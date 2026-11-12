@@ -25,6 +25,7 @@ namespace PaDDY.Services
         private WhisperFactory? _factory;
         private string? _loadedModelKey;
         private bool _loadedUseCuda;
+        private bool _loadedRequestedUseCuda;
         private bool _disposed;
 
         private static GgmlType MapModel(string? model) => (model ?? "tiny").Trim().ToLowerInvariant() switch
@@ -322,7 +323,8 @@ namespace PaDDY.Services
             await _gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                if (_factory != null && _loadedModelKey == key && _loadedUseCuda == useCuda)
+                bool shouldUseCuda = useCuda && CudaManager.IsCudaPackInstalled();
+                if (_factory != null && _loadedModelKey == key && (_loadedUseCuda == shouldUseCuda || _loadedRequestedUseCuda == useCuda))
                     return _factory;
 
                 string fileName = ModelFileName(type);
@@ -349,35 +351,62 @@ namespace PaDDY.Services
                     finalModelPath = appDataPath;
                 }
 
-                // Configure CUDA runtime preference before creating the factory
-                if (useCuda)
+                await Task.Run(() =>
                 {
-                    CudaManager.InitializeCudaRuntimeEnvironment();
-                    RuntimeOptions.RuntimeLibraryOrder = new List<RuntimeLibrary>
-                    {
-                        RuntimeLibrary.Cuda,
-                        RuntimeLibrary.Cpu
-                    };
-                }
-                else
-                {
-                    RuntimeOptions.RuntimeLibraryOrder = new List<RuntimeLibrary>
-                    {
-                        RuntimeLibrary.Cpu
-                    };
-                }
+                    ct.ThrowIfCancellationRequested();
 
-                _factory?.Dispose();
-                var factoryOptions = new WhisperFactoryOptions { UseGpu = useCuda };
-                _factory = WhisperFactory.FromPath(finalModelPath, factoryOptions);
-                _loadedModelKey = key;
-                _loadedUseCuda = useCuda;
+                    _factory?.Dispose();
+                    _factory = null;
 
-                if (useCuda && RuntimeOptions.LoadedLibrary != RuntimeLibrary.Cuda)
-                {
-                    System.Diagnostics.Debug.WriteLine(
-                        $"Whisper: CUDA requested but '{RuntimeOptions.LoadedLibrary}' runtime loaded (CUDA Toolkit libraries missing?) — running on CPU.");
-                }
+                    if (shouldUseCuda)
+                    {
+                        CudaManager.InitializeCudaRuntimeEnvironment();
+                        RuntimeOptions.RuntimeLibraryOrder = new List<RuntimeLibrary>
+                        {
+                            RuntimeLibrary.Cuda,
+                            RuntimeLibrary.Cpu
+                        };
+                    }
+                    else
+                    {
+                        RuntimeOptions.RuntimeLibraryOrder = new List<RuntimeLibrary>
+                        {
+                            RuntimeLibrary.Cpu
+                        };
+                    }
+
+                    bool actualUseCuda = shouldUseCuda;
+                    try
+                    {
+                        var factoryOptions = new WhisperFactoryOptions { UseGpu = shouldUseCuda };
+                        _factory = WhisperFactory.FromPath(finalModelPath, factoryOptions);
+                    }
+                    catch (Exception ex) when (shouldUseCuda)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"Whisper: CUDA initialization failed ({ex.Message}) — falling back to CPU.");
+                        actualUseCuda = false;
+                        RuntimeOptions.RuntimeLibraryOrder = new List<RuntimeLibrary>
+                        {
+                            RuntimeLibrary.Cpu
+                        };
+                        _factory = WhisperFactory.FromPath(finalModelPath, new WhisperFactoryOptions { UseGpu = false });
+                    }
+
+                    _loadedModelKey = key;
+                    _loadedUseCuda = actualUseCuda;
+                    _loadedRequestedUseCuda = useCuda;
+
+                    if (useCuda && !actualUseCuda)
+                    {
+                        System.Diagnostics.Debug.WriteLine("Whisper: Running on CPU fallback.");
+                    }
+                    else if (actualUseCuda && RuntimeOptions.LoadedLibrary != RuntimeLibrary.Cuda)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"Whisper: CUDA requested but '{RuntimeOptions.LoadedLibrary}' runtime loaded (CUDA Toolkit libraries missing?) — running on CPU.");
+                    }
+                }, ct).ConfigureAwait(false);
 
                 return _factory;
             }

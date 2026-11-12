@@ -97,6 +97,9 @@ namespace PaDDY
         private uint _capturedVk;
         private bool _capturingKey;
         private bool _isChangingNonDestructiveGlobal;
+        private bool _isClosed;
+        private bool _pendingUseCudaForSpeech;
+        private bool _isLocalCudaDownloadInProgress;
 
         private readonly ObservableCollection<VstPluginListItem> _vst2PluginItems = new();
 
@@ -115,6 +118,7 @@ namespace PaDDY
         public SettingsWindow(AppSettings settings)
         {
             _settings = settings;
+            _pendingUseCudaForSpeech = _settings.UseCudaForSpeech;
             _originalUiScale = _settings.UiScale;
             SelectedUiScale = _settings.UiScale;
             _suppressZoomSliderEvents = true;
@@ -134,6 +138,7 @@ namespace PaDDY
             Loaded += OnLoaded;
             Closed += (_, _) =>
             {
+                _isClosed = true;
                 App.DebugModeChanged -= OnDebugModeChanged;
                 PaDDY.Services.SpeechRecognitionService.DownloadProgressUpdated -= OnSpeechModelDownloadProgressUpdated;
                 PaDDY.Services.CudaManager.DownloadProgressUpdated -= OnCudaDownloadProgressUpdated;
@@ -301,7 +306,7 @@ namespace PaDDY
             UpdateDownloadButtonState();
 
             // CUDA GPU acceleration
-            UpdateCudaStatusAndButtons();
+            _ = RefreshCudaStatusAsync();
 
             // Discord Integration
             DiscordRichPresenceCheck.IsChecked = _settings.DiscordRichPresenceEnabled;
@@ -624,6 +629,16 @@ namespace PaDDY
 
         private void OkButton_Click(object sender, RoutedEventArgs e)
         {
+            if (PaDDY.Services.CudaManager.IsDownloading)
+            {
+                System.Windows.MessageBox.Show(
+                    "A CUDA acceleration pack download is currently in progress. Please wait for it to complete or cancel it by closing Settings.",
+                    "PaDDY",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                return;
+            }
+
             int ci = CodecCombo.SelectedIndex;
             SelectedCodec = ci >= 0 && ci < _visibleCodecOptions.Count ? _visibleCodecOptions[ci].Value : "wav";
             SelectedBufferDurationMs = (int)(BufferDurationSlider.Value * 1000);
@@ -1139,41 +1154,61 @@ namespace PaDDY
             }
         }
 
-        private void UpdateCudaStatusAndButtons()
+        private void ApplyCudaDownloadingUi()
         {
+            UseCudaCheck.IsEnabled = false;
+            DownloadCudaBtn.IsEnabled = false;
+            RemoveCudaBtn.IsEnabled = false;
+            CudaDownloadProgress.Visibility = Visibility.Visible;
+            CudaDownloadStatusText.Visibility = Visibility.Visible;
+            if (PaDDY.Services.CudaManager.ActiveDownloadPercent < 0)
+            {
+                CudaDownloadProgress.IsIndeterminate = true;
+            }
+            else
+            {
+                CudaDownloadProgress.IsIndeterminate = false;
+                CudaDownloadProgress.Value = PaDDY.Services.CudaManager.ActiveDownloadPercent * 100;
+            }
+            CudaDownloadStatusText.Text = PaDDY.Services.CudaManager.ActiveStatusText;
+        }
+
+        private async Task RefreshCudaStatusAsync()
+        {
+            if (_isClosed) return;
+
             if (PaDDY.Services.CudaManager.IsDownloading)
             {
-                UseCudaCheck.IsEnabled = false;
-                DownloadCudaBtn.IsEnabled = false;
-                RemoveCudaBtn.IsEnabled = false;
-                CudaDownloadProgress.Visibility = Visibility.Visible;
-                CudaDownloadStatusText.Visibility = Visibility.Visible;
-                if (PaDDY.Services.CudaManager.ActiveDownloadPercent < 0)
-                {
-                    CudaDownloadProgress.IsIndeterminate = true;
-                }
-                else
-                {
-                    CudaDownloadProgress.IsIndeterminate = false;
-                    CudaDownloadProgress.Value = PaDDY.Services.CudaManager.ActiveDownloadPercent * 100;
-                }
-                CudaDownloadStatusText.Text = PaDDY.Services.CudaManager.ActiveStatusText;
+                ApplyCudaDownloadingUi();
                 return;
             }
 
             CudaDownloadProgress.Visibility = Visibility.Collapsed;
             CudaDownloadStatusText.Visibility = Visibility.Collapsed;
+            UseCudaCheck.IsEnabled = false;
+            DownloadCudaBtn.IsEnabled = false;
+            RemoveCudaBtn.IsEnabled = false;
+
+            bool nvidiaDetected = await Helpers.GpuHelper.IsNvidiaGpuAvailableAsync();
+            bool cudaInstalled = await Task.Run(PaDDY.Services.CudaManager.IsCudaPackInstalled);
+            bool cudaRuntimeOk = nvidiaDetected && cudaInstalled && await Helpers.GpuHelper.IsCudaRuntimeAvailableAsync();
+
+            if (_isClosed) return;
+
+            if (PaDDY.Services.CudaManager.IsDownloading)
+            {
+                ApplyCudaDownloadingUi();
+                return;
+            }
+
             DownloadCudaBtn.IsEnabled = true;
             RemoveCudaBtn.IsEnabled = true;
-
-            bool nvidiaDetected = Helpers.GpuHelper.IsNvidiaGpuAvailable;
-            bool cudaInstalled = PaDDY.Services.CudaManager.IsCudaPackInstalled();
-            bool cudaRuntimeOk = Helpers.GpuHelper.IsCudaRuntimeAvailable;
 
             if (!nvidiaDetected)
             {
                 UseCudaCheck.IsEnabled = false;
                 UseCudaCheck.IsChecked = false;
+                _pendingUseCudaForSpeech = false;
                 CudaStatusText.Text = LocalizationManager.Instance["CudaNotAvailable"];
                 CudaStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
                     System.Windows.Media.Color.FromRgb(0x60, 0x60, 0x90));
@@ -1183,10 +1218,21 @@ namespace PaDDY
             else if (cudaInstalled && cudaRuntimeOk)
             {
                 UseCudaCheck.IsEnabled = true;
-                UseCudaCheck.IsChecked = _settings.UseCudaForSpeech;
+                UseCudaCheck.IsChecked = _pendingUseCudaForSpeech;
                 CudaStatusText.Text = LocalizationManager.Instance["CudaPackInstalled"];
                 CudaStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
                     System.Windows.Media.Color.FromRgb(0x60, 0x90, 0x60));
+                DownloadCudaBtn.Visibility = Visibility.Collapsed;
+                RemoveCudaBtn.Visibility = Visibility.Visible;
+            }
+            else if (cudaInstalled)
+            {
+                UseCudaCheck.IsEnabled = false;
+                UseCudaCheck.IsChecked = false;
+                _pendingUseCudaForSpeech = false;
+                CudaStatusText.Text = LocalizationManager.Instance["CudaNotAvailable"];
+                CudaStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
+                    System.Windows.Media.Color.FromRgb(0xB0, 0x60, 0x50));
                 DownloadCudaBtn.Visibility = Visibility.Collapsed;
                 RemoveCudaBtn.Visibility = Visibility.Visible;
             }
@@ -1194,6 +1240,7 @@ namespace PaDDY
             {
                 UseCudaCheck.IsEnabled = true;
                 UseCudaCheck.IsChecked = false;
+                _pendingUseCudaForSpeech = false;
                 CudaStatusText.Text = LocalizationManager.Instance["CudaPackNotInstalled"];
                 CudaStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
                     System.Windows.Media.Color.FromRgb(0xB0, 0x90, 0x50));
@@ -1204,8 +1251,12 @@ namespace PaDDY
 
         private void OnCudaDownloadProgressUpdated(double percent, string statusText)
         {
-            Dispatcher.Invoke(() =>
+            if (_isClosed) return;
+
+            Dispatcher.InvokeAsync(() =>
             {
+                if (_isClosed) return;
+
                 if (percent >= 0)
                 {
                     CudaDownloadProgress.IsIndeterminate = false;
@@ -1227,32 +1278,58 @@ namespace PaDDY
                     RemoveCudaBtn.IsEnabled = false;
                     UseCudaCheck.IsEnabled = false;
                 }
-                else
+                else if (!_isLocalCudaDownloadInProgress)
                 {
-                    UpdateCudaStatusAndButtons();
+                    _ = RefreshCudaStatusAsync();
                 }
             });
         }
 
         private async void UseCudaCheck_Click(object sender, RoutedEventArgs e)
         {
-            if (UseCudaCheck.IsChecked == true && !PaDDY.Services.CudaManager.IsCudaPackInstalled())
+            if (UseCudaCheck.IsChecked == true)
             {
-                var res = System.Windows.MessageBox.Show(
-                    LocalizationManager.Instance["CudaPackNotInstalled"] + "\n\nWould you like to download it now?",
-                    "PaDDY",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Question);
+                if (!PaDDY.Services.CudaManager.IsCudaPackInstalled())
+                {
+                    var res = System.Windows.MessageBox.Show(
+                        LocalizationManager.Instance["CudaPackNotInstalled"] + "\n\nWould you like to download it now?",
+                        "PaDDY",
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Question);
 
-                if (res == MessageBoxResult.Yes)
-                {
                     UseCudaCheck.IsChecked = false;
-                    await StartCudaDownloadAsync();
+                    _pendingUseCudaForSpeech = false;
+
+                    if (res == MessageBoxResult.Yes)
+                    {
+                        await StartCudaDownloadAsync();
+                    }
+                    return;
                 }
-                else
+
+                UseCudaCheck.IsEnabled = false;
+                bool runtimeOk = await Helpers.GpuHelper.IsCudaRuntimeAvailableAsync();
+                if (_isClosed) return;
+
+                if (!runtimeOk)
                 {
+                    _pendingUseCudaForSpeech = false;
                     UseCudaCheck.IsChecked = false;
+                    System.Windows.MessageBox.Show(
+                        "CUDA runtime could not be initialized on this GPU/driver. Please verify your NVIDIA driver supports CUDA 13.",
+                        "PaDDY",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                    await RefreshCudaStatusAsync();
+                    return;
                 }
+
+                UseCudaCheck.IsEnabled = true;
+                _pendingUseCudaForSpeech = true;
+            }
+            else
+            {
+                _pendingUseCudaForSpeech = false;
             }
         }
 
@@ -1265,6 +1342,7 @@ namespace PaDDY
         {
             if (PaDDY.Services.CudaManager.IsDownloading) return;
 
+            _isLocalCudaDownloadInProgress = true;
             DownloadCudaBtn.IsEnabled = false;
             RemoveCudaBtn.IsEnabled = false;
             UseCudaCheck.IsEnabled = false;
@@ -1275,36 +1353,47 @@ namespace PaDDY
 
             try
             {
-                var progress = new Progress<(double Percent, string StatusText)>(p =>
-                {
-                    if (p.Percent < 0)
-                    {
-                        CudaDownloadProgress.IsIndeterminate = true;
-                    }
-                    else
-                    {
-                        CudaDownloadProgress.IsIndeterminate = false;
-                        CudaDownloadProgress.Value = p.Percent * 100;
-                    }
-                    CudaDownloadStatusText.Text = p.StatusText;
-                });
-
-                await PaDDY.Services.CudaManager.DownloadCudaPackAsync(progress);
+                await PaDDY.Services.CudaManager.DownloadCudaPackAsync();
                 Helpers.GpuHelper.InvalidateCudaCache();
-                UseCudaCheck.IsChecked = true;
+
+                bool runtimeOk = await Helpers.GpuHelper.IsCudaRuntimeAvailableAsync();
+                _pendingUseCudaForSpeech = runtimeOk;
+
+                if (!runtimeOk && !_isClosed)
+                {
+                    System.Windows.MessageBox.Show(
+                        "CUDA Acceleration Pack was downloaded, but the CUDA 13 runtime could not initialize on your current NVIDIA driver. Please update your NVIDIA driver and try again.",
+                        "PaDDY",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                _pendingUseCudaForSpeech = false;
             }
             catch (Exception ex)
             {
-                System.Windows.MessageBox.Show($"CUDA download failed: {ex.Message}", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Error);
+                _pendingUseCudaForSpeech = false;
+                if (!_isClosed)
+                {
+                    System.Windows.MessageBox.Show($"CUDA download failed: {ex.Message}", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Error);
+                }
             }
             finally
             {
-                UpdateCudaStatusAndButtons();
+                _isLocalCudaDownloadInProgress = false;
+                if (!_isClosed)
+                {
+                    await RefreshCudaStatusAsync();
+                }
             }
         }
 
-        private void RemoveCudaBtn_Click(object sender, RoutedEventArgs e)
+        private async void RemoveCudaBtn_Click(object sender, RoutedEventArgs e)
         {
+            if (PaDDY.Services.CudaManager.IsDownloading) return;
+
             var res = System.Windows.MessageBox.Show(
                 LocalizationManager.Instance["ConfirmDeleteCudaPrompt"],
                 LocalizationManager.Instance["ConfirmDeleteCudaTitle"],
@@ -1317,8 +1406,9 @@ namespace PaDDY
                 Helpers.GpuHelper.InvalidateCudaCache();
                 if (deleted)
                 {
+                    _pendingUseCudaForSpeech = false;
                     UseCudaCheck.IsChecked = false;
-                    UpdateCudaStatusAndButtons();
+                    await RefreshCudaStatusAsync();
                 }
                 else
                 {
@@ -1329,6 +1419,22 @@ namespace PaDDY
 
         protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
         {
+            if (!Confirmed && PaDDY.Services.CudaManager.IsDownloading)
+            {
+                var res = System.Windows.MessageBox.Show(
+                    "A CUDA acceleration pack download is still in progress. Cancel the download and close Settings?",
+                    "PaDDY",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+                if (res != MessageBoxResult.Yes)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+
+                PaDDY.Services.CudaManager.CancelDownload();
+            }
+
             // If the dialog was not confirmed, revert any live theme/meter/font preview.
             if (!Confirmed)
             {

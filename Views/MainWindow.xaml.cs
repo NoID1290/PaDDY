@@ -3803,8 +3803,11 @@ namespace PaDDY
                 }
                 else if (arttsvalue == true)
                 {
-                    string suffix = _settings.UseCudaForSpeech && Helpers.GpuHelper.IsCudaRuntimeAvailable ? " (CUDA)" : "";
-                    SetInfoLabel(WhisperStatusLabel, nm, LocalizationManager.Instance["STTEnabled"] + suffix);
+                    SetInfoLabel(WhisperStatusLabel, nm, LocalizationManager.Instance["STTEnabled"]);
+                    if (_settings.UseCudaForSpeech)
+                    {
+                        _ = UpdateWhisperCudaStatusSuffixAsync(nm);
+                    }
                 }
                 else
                 {
@@ -3816,6 +3819,32 @@ namespace PaDDY
             {
                 SetInfoLabel(WhisperStatusLabel, nm, LocalizationManager.Instance["STTUnavailable"]);
                 return;
+            }
+        }
+
+        private async Task UpdateWhisperCudaStatusSuffixAsync(string nm)
+        {
+            try
+            {
+                bool cudaAvailable = await Helpers.GpuHelper.IsCudaRuntimeAvailableAsync();
+                if (!cudaAvailable) return;
+
+                void Apply()
+                {
+                    if (_settings.AutoRenameWithSpeech == true && _settings.UseCudaForSpeech)
+                    {
+                        SetInfoLabel(WhisperStatusLabel, nm, LocalizationManager.Instance["STTEnabled"] + " (CUDA)");
+                    }
+                }
+
+                if (Dispatcher.CheckAccess())
+                    Apply();
+                else
+                    await Dispatcher.InvokeAsync(Apply);
+            }
+            catch
+            {
+                // Ignore background CUDA status probe errors for status bar text
             }
         }
 

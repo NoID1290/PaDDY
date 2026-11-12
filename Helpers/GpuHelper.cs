@@ -3,6 +3,7 @@ using System.IO;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Threading.Tasks;
 
 namespace PaDDY.Helpers
 {
@@ -14,7 +15,12 @@ namespace PaDDY.Helpers
     [SupportedOSPlatform("windows")]
     internal static class GpuHelper
     {
+        private static readonly object _lock = new object();
         private static bool? _isNvidiaAvailable;
+        private static bool? _isCudaRuntimeAvailable;
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int CudaIntOutDelegate(out int value);
 
         /// <summary>
         /// Returns <c>true</c> when at least one NVIDIA video adapter is
@@ -24,26 +30,48 @@ namespace PaDDY.Helpers
         {
             get
             {
-                _isNvidiaAvailable ??= DetectNvidiaGpu();
-                return _isNvidiaAvailable.Value;
+                bool? cached = _isNvidiaAvailable;
+                if (cached.HasValue) return cached.Value;
+
+                bool detected = DetectNvidiaGpu();
+                lock (_lock)
+                {
+                    _isNvidiaAvailable ??= detected;
+                    return _isNvidiaAvailable.Value;
+                }
             }
         }
 
         /// <summary>
         /// Returns <c>true</c> when the Whisper CUDA native runtime is present
-        /// and can be loaded.
+        /// and can be initialized by the NVIDIA driver.
         /// </summary>
         public static bool IsCudaRuntimeAvailable
         {
             get
             {
-                return DetectCudaRuntime();
+                bool? cached = _isCudaRuntimeAvailable;
+                if (cached.HasValue) return cached.Value;
+
+                bool detected = DetectCudaRuntime();
+                lock (_lock)
+                {
+                    _isCudaRuntimeAvailable ??= detected;
+                    return _isCudaRuntimeAvailable.Value;
+                }
             }
         }
 
+        public static Task<bool> IsNvidiaGpuAvailableAsync() => Task.Run(() => IsNvidiaGpuAvailable);
+
+        public static Task<bool> IsCudaRuntimeAvailableAsync() => Task.Run(() => IsCudaRuntimeAvailable);
+
         public static void InvalidateCudaCache()
         {
-            // DetectCudaRuntime checks dynamically each time
+            lock (_lock)
+            {
+                _isCudaRuntimeAvailable = null;
+            }
         }
 
         private static bool DetectCudaRuntime()
@@ -54,40 +82,43 @@ namespace PaDDY.Helpers
             if (!Services.CudaManager.IsCudaPackInstalled())
                 return false;
 
+            IntPtr cudartHandle = IntPtr.Zero;
             try
             {
                 Services.CudaManager.InitializeCudaRuntimeEnvironment();
 
-                string dll = File.Exists(Path.Combine(Services.CudaManager.CudaWinX64Dir, "ggml-cuda-whisper.dll"))
-                    ? Path.Combine(Services.CudaManager.CudaWinX64Dir, "ggml-cuda-whisper.dll")
-                    : Path.Combine(Services.CudaManager.AppBundledCudaDir, "ggml-cuda-whisper.dll");
-
-                if (!File.Exists(dll))
+                // Probe only cudart64_13 (matching Whisper.net's CudaHelper check) and never load/unload
+                // ggml-cuda-whisper.dll on a detection probe.
+                if (!NativeLibrary.TryLoad("cudart64_13", out cudartHandle))
                     return false;
 
-                const uint LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x00000100;
-                const uint LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x00001000;
-                IntPtr handle = LoadLibraryExW(
-                    dll, IntPtr.Zero,
-                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-                if (handle == IntPtr.Zero)
+                if (!NativeLibrary.TryGetExport(cudartHandle, "cudaRuntimeGetVersion", out IntPtr getVersionPtr) ||
+                    !NativeLibrary.TryGetExport(cudartHandle, "cudaGetDeviceCount", out IntPtr getCountPtr))
                     return false;
 
-                FreeLibrary(handle);
+                var cudaRuntimeGetVersion = Marshal.GetDelegateForFunctionPointer<CudaIntOutDelegate>(getVersionPtr);
+                var cudaGetDeviceCount = Marshal.GetDelegateForFunctionPointer<CudaIntOutDelegate>(getCountPtr);
+
+                if (cudaRuntimeGetVersion(out int runtimeVersion) != 0 || runtimeVersion / 1000 != 13)
+                    return false;
+
+                if (cudaGetDeviceCount(out int deviceCount) != 0 || deviceCount <= 0)
+                    return false;
+
                 return true;
             }
             catch
             {
                 return false;
             }
+            finally
+            {
+                if (cudartHandle != IntPtr.Zero)
+                {
+                    NativeLibrary.Free(cudartHandle);
+                }
+            }
         }
-
-        [DllImport("kernel32.dll", EntryPoint = "LoadLibraryExW", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
-
-        [DllImport("kernel32.dll", EntryPoint = "FreeLibrary", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool FreeLibrary(IntPtr hLibModule);
 
         private static bool DetectNvidiaGpu()
         {
