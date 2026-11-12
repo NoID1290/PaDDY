@@ -31,25 +31,32 @@ namespace PaDDY.Controls
 
         private Action? _themeUnsubscribe;
 
+        private bool _isLoadedHooked;
+        private long _lastIdleTickMs;
+
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
             BuildBars();
-            if (Helpers.ThemeManager.PerformanceMode)
+            if (!_isLoadedHooked)
             {
-                _animTimer = new DispatcherTimer
+                _isLoadedHooked = true;
+                if (Helpers.ThemeManager.PerformanceMode)
                 {
-                    Interval = TimeSpan.FromMilliseconds(100)
-                };
-                _animTimer.Tick += AnimTimer_Tick;
-                _animTimer.Start();
-            }
-            else
-            {
-                CompositionTarget.Rendering += OnCompositionRendering;
-            }
+                    _animTimer = new DispatcherTimer
+                    {
+                        Interval = TimeSpan.FromMilliseconds(100)
+                    };
+                    _animTimer.Tick += AnimTimer_Tick;
+                    _animTimer.Start();
+                }
+                else
+                {
+                    CompositionTarget.Rendering += OnCompositionRendering;
+                }
 
-            Helpers.ThemeManager.ThemeChanged += OnThemeChanged;
-            _themeUnsubscribe = () => Helpers.ThemeManager.ThemeChanged -= OnThemeChanged;
+                Helpers.ThemeManager.ThemeChanged += OnThemeChanged;
+                _themeUnsubscribe = () => Helpers.ThemeManager.ThemeChanged -= OnThemeChanged;
+            }
         }
 
         private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -60,14 +67,18 @@ namespace PaDDY.Controls
                 _animTimer.Tick -= AnimTimer_Tick;
                 _animTimer = null;
             }
-            CompositionTarget.Rendering -= OnCompositionRendering;
-            _themeUnsubscribe?.Invoke();
-            _themeUnsubscribe = null;
+            if (_isLoadedHooked)
+            {
+                _isLoadedHooked = false;
+                CompositionTarget.Rendering -= OnCompositionRendering;
+                _themeUnsubscribe?.Invoke();
+                _themeUnsubscribe = null;
+            }
         }
 
         private void OnCompositionRendering(object? sender, EventArgs e)
         {
-            if (Helpers.ThemeManager.AnimationsPaused) return;
+            if (Helpers.ThemeManager.AnimationsPaused || !IsVisible) return;
             StepAnimation();
         }
 
@@ -98,6 +109,7 @@ namespace PaDDY.Controls
             brush.GradientStops.Add(new GradientStop(bottomColor, 0.0));
             brush.GradientStops.Add(new GradientStop(mainColor, 0.7));
             brush.GradientStops.Add(new GradientStop(topColor, 1.0));
+            brush.Freeze();
             return brush;
         }
 
@@ -159,7 +171,7 @@ namespace PaDDY.Controls
 
         private void AnimTimer_Tick(object? sender, EventArgs e)
         {
-            if (Helpers.ThemeManager.AnimationsPaused) return;
+            if (Helpers.ThemeManager.AnimationsPaused || !IsVisible) return;
             StepAnimation();
         }
 
@@ -167,10 +179,16 @@ namespace PaDDY.Controls
         {
             if (!_isPlaying)
             {
-                // Ambient subtle decay / low activity waveform
+                long nowMs = Environment.TickCount64;
+                if (nowMs - _lastIdleTickMs < 80)
+                    return;
+                _lastIdleTickMs = nowMs;
+
+                // Ambient subtle decay / low activity waveform (~12 FPS when idle)
+                double phaseOffset = DateTime.UtcNow.Ticks / 2000000.0;
                 for (int i = 0; i < BarCount; i++)
                 {
-                    double target = 4.0 + (Math.Sin(i * 0.4 + DateTime.Now.Ticks / 2000000.0) + 1.0) * 3.0;
+                    double target = 4.0 + (Math.Sin(i * 0.4 + phaseOffset) + 1.0) * 3.0;
                     _targetHeights[i] = target;
                 }
             }

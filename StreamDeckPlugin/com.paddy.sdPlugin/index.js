@@ -4,22 +4,42 @@ const net = require("net");
 const logger = streamDeck.logger.createScope("PaDDY");
 
 let client = null;
+let reconnectTimer = null;
+let rxBuffer = "";
 let isRecording = false;
 let isLiveMic = false;
 
+function scheduleReconnect() {
+    if (reconnectTimer) return;
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectToPaDDY();
+    }, 2000);
+}
+
 function connectToPaDDY() {
     if (client) return;
-    client = new net.Socket();
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
 
-    client.on("connect", () => {
+    const socket = new net.Socket();
+    client = socket;
+    rxBuffer = "";
+
+    socket.on("connect", () => {
         logger.info("Connected to PaDDY");
         // Request initial state or wait for update
     });
 
-    client.on("data", (data) => {
-        const lines = data.toString().split("\n");
-        for (const line of lines) {
-            if (!line.trim()) continue;
+    socket.on("data", (data) => {
+        rxBuffer += data.toString("utf8");
+        let newlineIdx;
+        while ((newlineIdx = rxBuffer.indexOf("\n")) !== -1) {
+            const line = rxBuffer.slice(0, newlineIdx).trim();
+            rxBuffer = rxBuffer.slice(newlineIdx + 1);
+            if (!line) continue;
             try {
                 const state = JSON.parse(line);
                 if (state.type === "padsList") {
@@ -45,18 +65,21 @@ function connectToPaDDY() {
         }
     });
 
-    client.on("close", () => {
+    socket.on("close", () => {
         logger.info("Disconnected from PaDDY");
-        client = null;
-        setTimeout(connectToPaDDY, 2000);
+        if (client === socket) {
+            client = null;
+        }
+        rxBuffer = "";
+        scheduleReconnect();
     });
 
-    client.on("error", (err) => {
+    socket.on("error", (err) => {
         logger.error("IPC Error: " + err.message);
-        client.destroy();
+        socket.destroy();
     });
 
-    client.connect(12900, "127.0.0.1");
+    socket.connect(12900, "127.0.0.1");
 }
 
 function sendCommand(cmd, args = {}, action) {

@@ -17,13 +17,16 @@ namespace NoIDSoftwork.EffectProcessor.Effects
 
         private IntPtr _moduleHandle;
         private IPluginFactory? _factory;
+        private IntPtr _factoryPtr;
+        private IntPtr _componentPtr;
+        private IntPtr _controllerPtr;
         private IntPtr _processorPtr;
         private IAudioProcessor? _processor;
         private IComponent? _component;
         private IEditController? _editController;
         private bool _isProcessing;
         private bool _disposed;
-        private int _lastBlockSize;
+        private int _maxBlockSize;
         private double _lastSampleRate;
 
         // Pre-allocated processing buffers (de-interleaved)
@@ -31,6 +34,14 @@ namespace NoIDSoftwork.EffectProcessor.Effects
         private float[][]? _outputChannelBuffers;
         private GCHandle[]? _inputPinHandles;
         private GCHandle[]? _outputPinHandles;
+        private IntPtr[]? _inputPtrs;
+        private IntPtr[]? _outputPtrs;
+        private GCHandle _inputPtrsHandle;
+        private GCHandle _outputPtrsHandle;
+        private AudioBusBuffers[]? _inputBusBuffers;
+        private AudioBusBuffers[]? _outputBusBuffers;
+        private GCHandle _inputBusHandle;
+        private GCHandle _outputBusHandle;
 
         public Vst3Effect(string pluginPath)
         {
@@ -120,6 +131,7 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             IntPtr factoryPtr = getFactory();
             if (factoryPtr == IntPtr.Zero)
                 throw new InvalidOperationException("GetPluginFactory returned null");
+            _factoryPtr = factoryPtr;
 
             // Direct C++ vtable dispatch for IPluginFactory (bypasses COM QueryInterface variations across VST3 SDKs)
             IntPtr factoryVtable = Marshal.ReadIntPtr(factoryPtr);
@@ -184,6 +196,8 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             if (hr != 0 || componentPtr == IntPtr.Zero)
                 throw new InvalidOperationException($"Failed to create VST3 component instance (HRESULT: 0x{hr:X8})");
 
+            _componentPtr = componentPtr;
+
             // Direct vtable dispatch to slot 3 for Initialize(IntPtr.Zero)
             IntPtr compVtable = Marshal.ReadIntPtr(componentPtr);
             IntPtr initCompPtr = Marshal.ReadIntPtr(compVtable, 3 * IntPtr.Size);
@@ -195,23 +209,34 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             try
             {
                 _component = (IComponent)Marshal.GetObjectForIUnknown(componentPtr);
+                Marshal.Release(componentPtr);
+                _componentPtr = IntPtr.Zero;
             }
             catch
             {
-                // Native vtable initialization already completed successfully
+                // Native vtable initialization already completed successfully; keep _componentPtr for Dispose
             }
 
             // Query IAudioProcessor using both VST3 byte layout and COM GUID layout
             Guid iAudioProcessorVst3 = CreateVst3Guid(0x42043F99, 0x453CB7DA, 0x9DE769A5, 0x3DC3AE9A);
-            int qiRes = Marshal.QueryInterface(componentPtr, ref iAudioProcessorVst3, out _processorPtr);
+            int qiRes = Marshal.QueryInterface(componentPtr, in iAudioProcessorVst3, out _processorPtr);
             if (qiRes != 0 || _processorPtr == IntPtr.Zero)
             {
                 Guid iAudioProcessorCom = new Guid("42043F99-453C-B7DA-9DE7-69A53DC3AE9A");
-                qiRes = Marshal.QueryInterface(componentPtr, ref iAudioProcessorCom, out _processorPtr);
+                qiRes = Marshal.QueryInterface(componentPtr, in iAudioProcessorCom, out _processorPtr);
             }
             if (qiRes != 0 || _processorPtr == IntPtr.Zero)
             {
                 _processorPtr = componentPtr;
+                // Avoid double-releasing the same raw pointer if fallback shares componentPtr
+                if (_componentPtr == componentPtr)
+                {
+                    _componentPtr = IntPtr.Zero;
+                }
+                else
+                {
+                    Marshal.AddRef(_processorPtr);
+                }
             }
 
             try
@@ -237,11 +262,18 @@ namespace NoIDSoftwork.EffectProcessor.Effects
                     }
                     if (hr == 0 && controllerPtr != IntPtr.Zero)
                     {
+                        _controllerPtr = controllerPtr;
                         IntPtr ctrlVtable = Marshal.ReadIntPtr(controllerPtr);
                         IntPtr ctrlInitPtr = Marshal.ReadIntPtr(ctrlVtable, 3 * IntPtr.Size);
                         var ctrlInit = Marshal.GetDelegateForFunctionPointer<ComponentInitializeDelegate>(ctrlInitPtr);
                         ctrlInit(controllerPtr, IntPtr.Zero);
-                        try { _editController = (IEditController)Marshal.GetObjectForIUnknown(controllerPtr); } catch { }
+                        try
+                        {
+                            _editController = (IEditController)Marshal.GetObjectForIUnknown(controllerPtr);
+                            Marshal.Release(controllerPtr);
+                            _controllerPtr = IntPtr.Zero;
+                        }
+                        catch { }
                     }
                 }
             }
@@ -292,13 +324,13 @@ namespace NoIDSoftwork.EffectProcessor.Effects
 
         public void ProcessBuffer(float[] buffer, int offset, int count, int channels, int sampleRate)
         {
-            if (_processor == null || !IsEnabled || _disposed) return;
+            if (buffer == null || _processor == null || !IsEnabled || _disposed || channels <= 0 || sampleRate <= 0) return;
 
             int sampleCount = count / channels;
             if (sampleCount <= 0) return;
 
-            // Setup processing if parameters changed
-            if (sampleRate != _lastSampleRate || sampleCount != _lastBlockSize)
+            // Only re-configure VST3 processing when sample rate changes or block size exceeds configured max
+            if (!_isProcessing || sampleRate != _lastSampleRate || sampleCount > _maxBlockSize)
             {
                 SetupProcessing(sampleRate, sampleCount);
             }
@@ -311,9 +343,10 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             // De-interleave input samples
             for (int c = 0; c < channels; c++)
             {
+                float[] dst = _inputChannelBuffers![c];
                 for (int i = 0; i < sampleCount; i++)
                 {
-                    _inputChannelBuffers![c][i] = buffer[offset + i * channels + c];
+                    dst[i] = buffer[offset + i * channels + c];
                 }
             }
 
@@ -343,9 +376,10 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             // Interleave output samples back
             for (int c = 0; c < channels; c++)
             {
+                float[] src = _outputChannelBuffers![c];
                 for (int i = 0; i < sampleCount; i++)
                 {
-                    buffer[offset + i * channels + c] = _outputChannelBuffers![c][i];
+                    buffer[offset + i * channels + c] = src[i];
                 }
             }
         }
@@ -376,7 +410,7 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             }
 
             _lastSampleRate = sampleRate;
-            _lastBlockSize = blockSize;
+            _maxBlockSize = blockSize;
         }
 
         private void EnsureBuffers(int channels, int sampleCount)
@@ -384,7 +418,9 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             int bufferChannels = Math.Max(2, channels); // Always allocate at least stereo (2 channels) to prevent crashes in stereo VST3 plugins
 
             if (_inputChannelBuffers != null && _inputChannelBuffers.Length == bufferChannels &&
-                _inputChannelBuffers[0].Length >= sampleCount)
+                _inputChannelBuffers[0].Length >= sampleCount &&
+                _inputPtrsHandle.IsAllocated && _outputPtrsHandle.IsAllocated &&
+                _inputBusHandle.IsAllocated && _outputBusHandle.IsAllocated)
                 return;
 
             FreeBufferPins();
@@ -393,6 +429,8 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             _outputChannelBuffers = new float[bufferChannels][];
             _inputPinHandles = new GCHandle[bufferChannels];
             _outputPinHandles = new GCHandle[bufferChannels];
+            _inputPtrs = new IntPtr[bufferChannels];
+            _outputPtrs = new IntPtr[bufferChannels];
 
             for (int c = 0; c < bufferChannels; c++)
             {
@@ -400,80 +438,62 @@ namespace NoIDSoftwork.EffectProcessor.Effects
                 _outputChannelBuffers[c] = new float[sampleCount];
                 _inputPinHandles[c] = GCHandle.Alloc(_inputChannelBuffers[c], GCHandleType.Pinned);
                 _outputPinHandles[c] = GCHandle.Alloc(_outputChannelBuffers[c], GCHandleType.Pinned);
+                _inputPtrs[c] = _inputPinHandles[c].AddrOfPinnedObject();
+                _outputPtrs[c] = _outputPinHandles[c].AddrOfPinnedObject();
             }
+
+            _inputPtrsHandle = GCHandle.Alloc(_inputPtrs, GCHandleType.Pinned);
+            _outputPtrsHandle = GCHandle.Alloc(_outputPtrs, GCHandleType.Pinned);
+
+            _inputBusBuffers = new[]
+            {
+                new AudioBusBuffers
+                {
+                    numChannels = bufferChannels,
+                    silenceFlags = 0,
+                    channelBuffers32 = _inputPtrsHandle.AddrOfPinnedObject()
+                }
+            };
+            _outputBusBuffers = new[]
+            {
+                new AudioBusBuffers
+                {
+                    numChannels = bufferChannels,
+                    silenceFlags = 0,
+                    channelBuffers32 = _outputPtrsHandle.AddrOfPinnedObject()
+                }
+            };
+            _inputBusHandle = GCHandle.Alloc(_inputBusBuffers, GCHandleType.Pinned);
+            _outputBusHandle = GCHandle.Alloc(_outputBusBuffers, GCHandleType.Pinned);
         }
 
         private void ProcessVst3Audio(int channels, int sampleCount)
         {
-            if (_processor == null || _inputPinHandles == null || _outputPinHandles == null) return;
+            if (_processor == null || !_inputBusHandle.IsAllocated || !_outputBusHandle.IsAllocated ||
+                _inputBusBuffers == null || _outputBusBuffers == null) return;
 
-            // Build channel pointer arrays
-            IntPtr[] inputPtrs = new IntPtr[channels];
-            IntPtr[] outputPtrs = new IntPtr[channels];
-            for (int c = 0; c < channels; c++)
+            _inputBusBuffers[0].numChannels = channels;
+            _inputBusBuffers[0].silenceFlags = 0;
+            _outputBusBuffers[0].numChannels = channels;
+            _outputBusBuffers[0].silenceFlags = 0;
+
+            var processData = new ProcessData
             {
-                inputPtrs[c] = _inputPinHandles[c].AddrOfPinnedObject();
-                outputPtrs[c] = _outputPinHandles[c].AddrOfPinnedObject();
-            }
+                processMode = 0, // kRealtime
+                symbolicSampleSize = 0, // kSample32
+                numSamples = sampleCount,
+                numInputs = 1,
+                numOutputs = 1,
+                inputs = _inputBusHandle.AddrOfPinnedObject(),
+                outputs = _outputBusHandle.AddrOfPinnedObject(),
+                inputParameterChanges = IntPtr.Zero,
+                outputParameterChanges = IntPtr.Zero,
+                inputEvents = IntPtr.Zero,
+                outputEvents = IntPtr.Zero,
+                processContext = IntPtr.Zero
+            };
 
-            // Pin the pointer arrays
-            var inputPtrsHandle = GCHandle.Alloc(inputPtrs, GCHandleType.Pinned);
-            var outputPtrsHandle = GCHandle.Alloc(outputPtrs, GCHandleType.Pinned);
-
-            try
-            {
-                // Create AudioBusBuffers for input
-                var inputBus = new AudioBusBuffers
-                {
-                    numChannels = channels,
-                    silenceFlags = 0,
-                    channelBuffers32 = inputPtrsHandle.AddrOfPinnedObject()
-                };
-
-                // Create AudioBusBuffers for output
-                var outputBus = new AudioBusBuffers
-                {
-                    numChannels = channels,
-                    silenceFlags = 0,
-                    channelBuffers32 = outputPtrsHandle.AddrOfPinnedObject()
-                };
-
-                // Pin the bus structs so we can get their addresses
-                var inputBusHandle = GCHandle.Alloc(inputBus, GCHandleType.Pinned);
-                var outputBusHandle = GCHandle.Alloc(outputBus, GCHandleType.Pinned);
-
-                try
-                {
-                    // Create ProcessData
-                    var processData = new ProcessData
-                    {
-                        processMode = 0, // kRealtime
-                        symbolicSampleSize = 0, // kSample32
-                        numSamples = sampleCount,
-                        numInputs = 1,
-                        numOutputs = 1,
-                        inputs = inputBusHandle.AddrOfPinnedObject(),
-                        outputs = outputBusHandle.AddrOfPinnedObject(),
-                        inputParameterChanges = IntPtr.Zero,
-                        outputParameterChanges = IntPtr.Zero,
-                        inputEvents = IntPtr.Zero,
-                        outputEvents = IntPtr.Zero,
-                        processContext = IntPtr.Zero
-                    };
-
-                    _processor.Process(ref processData);
-                }
-                finally
-                {
-                    inputBusHandle.Free();
-                    outputBusHandle.Free();
-                }
-            }
-            finally
-            {
-                inputPtrsHandle.Free();
-                outputPtrsHandle.Free();
-            }
+            _processor.Process(ref processData);
         }
 
         public void Reset()
@@ -520,6 +540,15 @@ namespace NoIDSoftwork.EffectProcessor.Effects
 
         private void FreeBufferPins()
         {
+            if (_inputBusHandle.IsAllocated) _inputBusHandle.Free();
+            if (_outputBusHandle.IsAllocated) _outputBusHandle.Free();
+            if (_inputPtrsHandle.IsAllocated) _inputPtrsHandle.Free();
+            if (_outputPtrsHandle.IsAllocated) _outputPtrsHandle.Free();
+            _inputBusBuffers = null;
+            _outputBusBuffers = null;
+            _inputPtrs = null;
+            _outputPtrs = null;
+
             if (_inputPinHandles != null)
             {
                 foreach (var h in _inputPinHandles)
@@ -583,6 +612,21 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             {
                 Marshal.Release(_processorPtr);
                 _processorPtr = IntPtr.Zero;
+            }
+            if (_componentPtr != IntPtr.Zero)
+            {
+                Marshal.Release(_componentPtr);
+                _componentPtr = IntPtr.Zero;
+            }
+            if (_controllerPtr != IntPtr.Zero)
+            {
+                Marshal.Release(_controllerPtr);
+                _controllerPtr = IntPtr.Zero;
+            }
+            if (_factoryPtr != IntPtr.Zero)
+            {
+                Marshal.Release(_factoryPtr);
+                _factoryPtr = IntPtr.Zero;
             }
 
             if (_moduleHandle != IntPtr.Zero)

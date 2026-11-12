@@ -377,62 +377,96 @@ namespace PaDDY.Views
             CustomHexTextBox.IsEnabled = false;
 
             ProgressCard.Visibility = Visibility.Visible;
+            _cts?.Dispose();
             _cts = new CancellationTokenSource();
+            var cts = _cts;
 
             ConvertedResults.Clear();
             int total = _items.Count;
             int currentStep = 0;
 
-            foreach (var item in _items)
+            try
             {
-                currentStep++;
-                string displayLabel = string.IsNullOrWhiteSpace(item.DisplayName)
-                    ? Path.GetFileNameWithoutExtension(item.FilePath)
-                    : item.DisplayName;
-
-                ProgressStatusText.Text = total > 1
-                    ? $"Converting ({currentStep}/{total}): {displayLabel} -> {item.TargetCodec.ToUpperInvariant()}..."
-                    : $"Converting {displayLabel} -> {item.TargetCodec.ToUpperInvariant()}...";
-
-                ConversionProgressBar.Value = 0;
-                ProgressPercentText.Text = "0%";
-
-                var progress = new Progress<double>(percent =>
+                foreach (var item in _items)
                 {
-                    ConversionProgressBar.Value = percent;
-                    ProgressPercentText.Text = $"{percent:F0}%";
-                });
+                    cts.Token.ThrowIfCancellationRequested();
+                    currentStep++;
+                    string displayLabel = string.IsNullOrWhiteSpace(item.DisplayName)
+                        ? Path.GetFileNameWithoutExtension(item.FilePath)
+                        : item.DisplayName;
 
-                var result = await AudioImportService.ConvertAndImportAsync(item.FilePath, item.TargetCodec, progress, _cts.Token);
-                if (result.Success)
-                {
-                    result.DisplayName = displayLabel;
-                    result.PadColor = item.PadColor;
-                    ConvertedResults.Add(result);
+                    ProgressStatusText.Text = total > 1
+                        ? $"Converting ({currentStep}/{total}): {displayLabel} -> {item.TargetCodec.ToUpperInvariant()}..."
+                        : $"Converting {displayLabel} -> {item.TargetCodec.ToUpperInvariant()}...";
+
+                    ConversionProgressBar.Value = 0;
+                    ProgressPercentText.Text = "0%";
+
+                    var progress = new Progress<double>(percent =>
+                    {
+                        ConversionProgressBar.Value = percent;
+                        ProgressPercentText.Text = $"{percent:F0}%";
+                    });
+
+                    var result = await AudioImportService.ConvertAndImportAsync(item.FilePath, item.TargetCodec, progress, cts.Token);
+                    if (result.Success)
+                    {
+                        result.DisplayName = displayLabel;
+                        result.PadColor = item.PadColor;
+                        ConvertedResults.Add(result);
+                    }
+                    else
+                    {
+                        WpfMessageBox.Show(
+                            $"Failed to import \"{displayLabel}\": {result.ErrorMessage}",
+                            "Import Error",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Warning);
+                    }
                 }
-                else
+
+                ProgressStatusText.Text = "Import complete!";
+                ConversionProgressBar.Value = 100;
+                ProgressPercentText.Text = "100%";
+
+                await Task.Delay(200, cts.Token);
+
+                if (!_isClosed)
                 {
-                    WpfMessageBox.Show(
-                        $"Failed to import \"{displayLabel}\": {result.ErrorMessage}",
-                        "Import Error",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Warning);
+                    DialogResult = ConvertedResults.Count > 0;
+                    Close();
                 }
             }
+            catch (OperationCanceledException)
+            {
+                if (!_isClosed)
+                {
+                    DialogResult = false;
+                    Close();
+                }
+            }
+            finally
+            {
+                if (ReferenceEquals(_cts, cts))
+                    _cts = null;
+                cts.Dispose();
+            }
+        }
 
-            ProgressStatusText.Text = "Import complete!";
-            ConversionProgressBar.Value = 100;
-            ProgressPercentText.Text = "100%";
+        private bool _isClosed;
 
-            await Task.Delay(200);
-
-            DialogResult = ConvertedResults.Count > 0;
-            Close();
+        protected override void OnClosed(EventArgs e)
+        {
+            _isClosed = true;
+            try { _cts?.Cancel(); } catch { }
+            _cts?.Dispose();
+            _cts = null;
+            base.OnClosed(e);
         }
 
         private void CancelButton_Click(object sender, RoutedEventArgs e)
         {
-            _cts?.Cancel();
+            try { _cts?.Cancel(); } catch { }
             DialogResult = false;
             Close();
         }

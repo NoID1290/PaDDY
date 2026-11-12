@@ -35,16 +35,24 @@ namespace PaDDY.Services
         /// </summary>
         public void Register(Window window, uint modifiers, uint virtualKey)
         {
-            if (_registered) Unregister();
+            Unregister();
 
             var helper = new WindowInteropHelper(window);
             IntPtr hwnd = helper.Handle;
             if (hwnd == IntPtr.Zero) return;
 
-            _hwndSource = HwndSource.FromHwnd(hwnd);
-            _hwndSource?.AddHook(WndProc);
+            var source = HwndSource.FromHwnd(hwnd);
+            if (source == null) return;
+
+            source.AddHook(WndProc);
+            _hwndSource = source;
 
             _registered = RegisterHotKey(hwnd, HotkeyId, modifiers, virtualKey);
+            if (!_registered)
+            {
+                source.RemoveHook(WndProc);
+                _hwndSource = null;
+            }
         }
 
         /// <summary>Re-registers with new modifier/key combination. Silently no-ops if not yet registered.</summary>
@@ -56,9 +64,8 @@ namespace PaDDY.Services
 
         public void Unregister()
         {
-            if (!_registered) return;
             IntPtr hwnd = _hwndSource?.Handle ?? IntPtr.Zero;
-            if (hwnd != IntPtr.Zero)
+            if (_registered && hwnd != IntPtr.Zero)
                 UnregisterHotKey(hwnd, HotkeyId);
             _hwndSource?.RemoveHook(WndProc);
             _hwndSource = null;

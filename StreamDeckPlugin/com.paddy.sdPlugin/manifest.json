@@ -6,7 +6,12 @@
       "Name": "Toggle Record",
       "States": [
         {
-          "Image": "icon"
+          "Image": "icon",
+          "Title": "Idle"
+        },
+        {
+          "Image": "icon",
+          "Title": "REC"
         }
       ],
       "SupportedInMultiActions": false,
@@ -43,7 +48,12 @@
       "Name": "Live Mic",
       "States": [
         {
-          "Image": "icon"
+          "Image": "icon",
+          "Title": "Off"
+        },
+        {
+          "Image": "icon",
+          "Title": "ON"
         }
       ],
       "SupportedInMultiActions": true,

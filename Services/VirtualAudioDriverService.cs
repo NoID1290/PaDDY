@@ -102,7 +102,16 @@ namespace PaDDY.Services
             {
                 using var enumerator = new MMDeviceEnumerator();
                 var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-                return devices.Any(d => SpeakerKeywords.Any(k => d.FriendlyName.Contains(k, StringComparison.OrdinalIgnoreCase)));
+                bool found = false;
+                foreach (var d in devices)
+                {
+                    using (d)
+                    {
+                        if (!found && SpeakerKeywords.Any(k => d.FriendlyName.Contains(k, StringComparison.OrdinalIgnoreCase)))
+                            found = true;
+                    }
+                }
+                return found;
             }
             catch
             {
@@ -119,7 +128,16 @@ namespace PaDDY.Services
             {
                 using var enumerator = new MMDeviceEnumerator();
                 var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
-                return devices.Any(d => MicKeywords.Any(k => d.FriendlyName.Contains(k, StringComparison.OrdinalIgnoreCase)));
+                bool found = false;
+                foreach (var d in devices)
+                {
+                    using (d)
+                    {
+                        if (!found && MicKeywords.Any(k => d.FriendlyName.Contains(k, StringComparison.OrdinalIgnoreCase)))
+                            found = true;
+                    }
+                }
+                return found;
             }
             catch
             {
@@ -148,20 +166,22 @@ namespace PaDDY.Services
             {
                 using var searcher = new ManagementObjectSearcher(
                     "SELECT Name, ConfigManagerErrorCode FROM Win32_PnPEntity WHERE Name LIKE '%VB-Audio%' OR Name LIKE '%CABLE%' OR DeviceID LIKE '%VBCABLE%'");
+                using var results = searcher.Get();
 
-                foreach (ManagementObject obj in searcher.Get())
+                bool foundAny = false;
+                foreach (ManagementBaseObject obj in results)
                 {
-                    if (obj["ConfigManagerErrorCode"] is uint uCode && uCode != 0)
-                        return (int)uCode;
-                    if (obj["ConfigManagerErrorCode"] is int iCode && iCode != 0)
-                        return iCode;
+                    using (obj)
+                    {
+                        foundAny = true;
+                        if (obj["ConfigManagerErrorCode"] is uint uCode && uCode != 0)
+                            return (int)uCode;
+                        if (obj["ConfigManagerErrorCode"] is int iCode && iCode != 0)
+                            return iCode;
+                    }
                 }
 
-                // If any matching device exists with code 0, return 0
-                foreach (ManagementObject obj in searcher.Get())
-                {
-                    return 0;
-                }
+                return foundAny ? 0 : -1;
             }
             catch { }
             return -1;
@@ -177,24 +197,26 @@ namespace PaDDY.Services
             {
                 using var enumerator = new MMDeviceEnumerator();
                 var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-                
-                // Prioritize exact CABLE Input match first
+
+                int fallbackIdx = -1;
                 for (int i = 0; i < devices.Count; i++)
                 {
-                    if (devices[i].FriendlyName.Contains(DefaultSpeakerKeyword, StringComparison.OrdinalIgnoreCase))
+                    using var d = devices[i];
+                    string name = d.FriendlyName;
+                    if (name.Contains(DefaultSpeakerKeyword, StringComparison.OrdinalIgnoreCase))
                     {
+                        // Dispose remaining devices before returning exact match
+                        for (int j = i + 1; j < devices.Count; j++) devices[j].Dispose();
                         return i + 1; // 1-based index (0 = default)
+                    }
+                    if (fallbackIdx == -1 && SpeakerKeywords.Any(k => name.Contains(k, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        fallbackIdx = i + 1;
                     }
                 }
 
-                // Fall back to any matching speaker keyword
-                for (int i = 0; i < devices.Count; i++)
-                {
-                    if (SpeakerKeywords.Any(k => devices[i].FriendlyName.Contains(k, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        return i + 1;
-                    }
-                }
+                if (fallbackIdx != -1)
+                    return fallbackIdx;
             }
             catch { }
             return -1;
@@ -327,19 +349,16 @@ namespace PaDDY.Services
                     var devInfoData = new SP_DEVINFO_DATA();
                     devInfoData.cbSize = (uint)Marshal.SizeOf<SP_DEVINFO_DATA>();
                     uint memberIndex = 0;
+                    byte[] buffer = new byte[1024];
 
                     while (SetupDiEnumDeviceInfo(devInfoSet, memberIndex, ref devInfoData))
                     {
-                        byte[] buffer = new byte[1024];
                         if (SetupDiGetDeviceRegistryProperty(devInfoSet, ref devInfoData, SPDRP_HARDWAREID, out _, buffer, (uint)buffer.Length, out uint reqSize))
                         {
                             string hwid = Encoding.Unicode.GetString(buffer, 0, (int)reqSize);
                             if (hwid.Contains("VirtualAudioDriver", StringComparison.OrdinalIgnoreCase))
                             {
-                                if (SetupDiCallClassInstaller(DIF_REMOVE, devInfoSet, ref devInfoData))
-                                {
-                                    continue;
-                                }
+                                SetupDiCallClassInstaller(DIF_REMOVE, devInfoSet, ref devInfoData);
                             }
                         }
                         memberIndex++;
@@ -468,7 +487,7 @@ namespace PaDDY.Services
                 // Fallback: Driver store cleanup via pnputil
                 try
                 {
-                    var process = Process.Start(new ProcessStartInfo
+                    using var process = Process.Start(new ProcessStartInfo
                     {
                         FileName = "powershell.exe",
                         Arguments = "-NoProfile -Command \"Get-WindowsDriver -Online -All | Where-Object { $_.OriginalFileName -like '*vbMmeCable*' -or $_.OriginalFileName -like '*VirtualAudioDriver*' } | ForEach-Object { pnputil /delete-driver $_.Driver /uninstall /force }\"",

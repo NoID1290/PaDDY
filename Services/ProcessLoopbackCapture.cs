@@ -117,6 +117,14 @@ namespace PaDDY.Services
             }
             catch (Exception ex)
             {
+                _isCapturing = false;
+                try { _captureThread?.Join(500); } catch { }
+                _captureThread = null;
+                try { _captureClient?.Dispose(); } catch { }
+                _captureClient = null;
+                try { _audioClient?.Dispose(); } catch { }
+                _audioClient = null;
+
                 throw new InvalidOperationException(
                     $"Process loopback failed at step [{step}]: {ex.GetType().Name}: {ex.Message}", ex);
             }
@@ -171,6 +179,7 @@ namespace PaDDY.Services
             }
             finally
             {
+                _isCapturing = false;
                 RaiseRecordingStopped(error);
             }
         }

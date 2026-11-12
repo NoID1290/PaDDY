@@ -151,7 +151,7 @@ public sealed class RemasterEffect : IAudioEffect
 
     public void ProcessBuffer(float[] buffer, int offset, int count, int channels, int sampleRate)
     {
-        if (channels < 1 || count <= 0) return;
+        if (channels < 1 || count <= 0 || sampleRate <= 0) return;
 
         // 1. Recompute EQ Biquads if coefficients changed
         if (_lastSampleRate != sampleRate ||
@@ -164,9 +164,9 @@ public sealed class RemasterEffect : IAudioEffect
             _lastPunch = PunchDb;
             _lastBrilliance = BrillianceDb;
 
-            ComputeLowShelf(0, WarmthDb, 120.0, sampleRate);
-            ComputePeaking(1, PunchDb, 2500.0, 0.8, sampleRate);
-            ComputeHighShelf(2, BrillianceDb, 10000.0, sampleRate);
+            ComputeLowShelf(0, WarmthDb, Math.Min(120.0, sampleRate * 0.45), sampleRate);
+            ComputePeaking(1, PunchDb, Math.Min(2500.0, sampleRate * 0.45), 0.8, sampleRate);
+            ComputeHighShelf(2, BrillianceDb, Math.Min(10000.0, sampleRate * 0.45), sampleRate);
         }
 
         if (_s1.GetLength(1) < channels)

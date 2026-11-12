@@ -15,11 +15,12 @@ namespace NoIDSoftwork.EffectProcessor.Effects
         private AEffect _effect;
 
         // Keep delegates alive
-        private AudioMasterCallbackDelegate _audioMasterCallback;
+        private AudioMasterCallbackDelegate? _audioMasterCallback;
+        private AEffectProcessProc? _processReplacingProc;
 
         private bool _isProcessing;
         private bool _disposed;
-        private int _lastBlockSize;
+        private int _maxBlockSize;
         private float _lastSampleRate;
 
         // Buffers
@@ -27,6 +28,10 @@ namespace NoIDSoftwork.EffectProcessor.Effects
         private float[][]? _outputChannelBuffers;
         private GCHandle[]? _inputPinHandles;
         private GCHandle[]? _outputPinHandles;
+        private IntPtr[]? _inputPtrs;
+        private IntPtr[]? _outputPtrs;
+        private GCHandle _inputPtrsHandle;
+        private GCHandle _outputPtrsHandle;
 
         public Vst2Effect(string pluginPath)
         {
@@ -76,6 +81,10 @@ namespace NoIDSoftwork.EffectProcessor.Effects
 
             // Open the plugin
             Dispatch(Vst2Opcodes.effOpen, 0, 0, IntPtr.Zero, 0.0f);
+            if (_effect.processReplacing != IntPtr.Zero)
+            {
+                _processReplacingProc = Marshal.GetDelegateForFunctionPointer<AEffectProcessProc>(_effect.processReplacing);
+            }
         }
 
         private IntPtr HostCallback(IntPtr effect, int opcode, int index, IntPtr value, IntPtr ptr, float opt)
@@ -98,12 +107,13 @@ namespace NoIDSoftwork.EffectProcessor.Effects
 
         public void ProcessBuffer(float[] buffer, int offset, int count, int channels, int sampleRate)
         {
-            if (!IsEnabled || _disposed || _effectPtr == IntPtr.Zero || _effect.processReplacing == IntPtr.Zero) return;
+            if (buffer == null || !IsEnabled || _disposed || _effectPtr == IntPtr.Zero || _processReplacingProc == null || channels <= 0 || sampleRate <= 0) return;
 
             int sampleCount = count / channels;
             if (sampleCount <= 0) return;
 
-            if (sampleRate != _lastSampleRate || sampleCount != _lastBlockSize)
+            // Only re-negotiate VST2 block size when sample rate changes or block size grows beyond current max
+            if (!_isProcessing || sampleRate != _lastSampleRate || sampleCount > _maxBlockSize)
             {
                 SetupProcessing(sampleRate, sampleCount);
             }
@@ -111,37 +121,38 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             EnsureBuffers(channels, sampleCount);
 
             int inputChannels = _inputChannelBuffers!.Length;
-            int outputChannels = _outputChannelBuffers!.Length;
 
             // De-interleave
             for (int c = 0; c < channels; c++)
             {
+                float[] dst = _inputChannelBuffers[c];
                 for (int i = 0; i < sampleCount; i++)
                 {
-                    _inputChannelBuffers![c][i] = buffer[offset + i * channels + c];
+                    dst[i] = buffer[offset + i * channels + c];
                 }
             }
 
             // If mono source and stereo plugin, copy channel 0 to channel 1
             if (channels == 1 && inputChannels >= 2)
             {
-                Array.Copy(_inputChannelBuffers![0], _inputChannelBuffers![1], sampleCount);
+                Array.Copy(_inputChannelBuffers[0], _inputChannelBuffers[1], sampleCount);
             }
 
             // Clear any remaining input channels
             for (int c = Math.Max(channels, 2); c < inputChannels; c++)
             {
-                Array.Clear(_inputChannelBuffers![c], 0, sampleCount);
+                Array.Clear(_inputChannelBuffers[c], 0, sampleCount);
             }
 
-            ProcessVst2Audio(inputChannels, outputChannels, sampleCount);
+            ProcessVst2Audio(sampleCount);
 
             // Interleave back
             for (int c = 0; c < channels; c++)
             {
+                float[] src = _outputChannelBuffers![c];
                 for (int i = 0; i < sampleCount; i++)
                 {
-                    buffer[offset + i * channels + c] = _outputChannelBuffers![c][i];
+                    buffer[offset + i * channels + c] = src[i];
                 }
             }
         }
@@ -161,7 +172,7 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             _isProcessing = true;
 
             _lastSampleRate = sampleRate;
-            _lastBlockSize = blockSize;
+            _maxBlockSize = blockSize;
         }
 
         private void EnsureBuffers(int channels, int sampleCount)
@@ -172,7 +183,8 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             if (_inputChannelBuffers != null && _inputChannelBuffers.Length == inputChannels &&
                 _inputChannelBuffers[0].Length >= sampleCount &&
                 _outputChannelBuffers != null && _outputChannelBuffers.Length == outputChannels &&
-                _outputChannelBuffers[0].Length >= sampleCount)
+                _outputChannelBuffers[0].Length >= sampleCount &&
+                _inputPtrsHandle.IsAllocated && _outputPtrsHandle.IsAllocated)
                 return;
 
             FreeBufferPins();
@@ -181,48 +193,32 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             _outputChannelBuffers = new float[outputChannels][];
             _inputPinHandles = new GCHandle[inputChannels];
             _outputPinHandles = new GCHandle[outputChannels];
+            _inputPtrs = new IntPtr[inputChannels];
+            _outputPtrs = new IntPtr[outputChannels];
 
             for (int c = 0; c < inputChannels; c++)
             {
                 _inputChannelBuffers[c] = new float[sampleCount];
                 _inputPinHandles[c] = GCHandle.Alloc(_inputChannelBuffers[c], GCHandleType.Pinned);
+                _inputPtrs[c] = _inputPinHandles[c].AddrOfPinnedObject();
             }
             for (int c = 0; c < outputChannels; c++)
             {
                 _outputChannelBuffers[c] = new float[sampleCount];
                 _outputPinHandles[c] = GCHandle.Alloc(_outputChannelBuffers[c], GCHandleType.Pinned);
+                _outputPtrs[c] = _outputPinHandles[c].AddrOfPinnedObject();
             }
+
+            _inputPtrsHandle = GCHandle.Alloc(_inputPtrs, GCHandleType.Pinned);
+            _outputPtrsHandle = GCHandle.Alloc(_outputPtrs, GCHandleType.Pinned);
         }
 
-        private void ProcessVst2Audio(int inputChannels, int outputChannels, int sampleCount)
+        private void ProcessVst2Audio(int sampleCount)
         {
-            if (_effectPtr == IntPtr.Zero || _inputPinHandles == null || _outputPinHandles == null) return;
+            if (_effectPtr == IntPtr.Zero || _processReplacingProc == null ||
+                !_inputPtrsHandle.IsAllocated || !_outputPtrsHandle.IsAllocated) return;
 
-            IntPtr[] inputPtrs = new IntPtr[inputChannels];
-            IntPtr[] outputPtrs = new IntPtr[outputChannels];
-            for (int c = 0; c < inputChannels; c++)
-            {
-                inputPtrs[c] = _inputPinHandles[c].AddrOfPinnedObject();
-            }
-            for (int c = 0; c < outputChannels; c++)
-            {
-                outputPtrs[c] = _outputPinHandles[c].AddrOfPinnedObject();
-            }
-
-            var processReplacing = Marshal.GetDelegateForFunctionPointer<AEffectProcessProc>(_effect.processReplacing);
-
-            var inputPtrsHandle = GCHandle.Alloc(inputPtrs, GCHandleType.Pinned);
-            var outputPtrsHandle = GCHandle.Alloc(outputPtrs, GCHandleType.Pinned);
-
-            try
-            {
-                processReplacing(_effectPtr, inputPtrsHandle.AddrOfPinnedObject(), outputPtrsHandle.AddrOfPinnedObject(), sampleCount);
-            }
-            finally
-            {
-                inputPtrsHandle.Free();
-                outputPtrsHandle.Free();
-            }
+            _processReplacingProc(_effectPtr, _inputPtrsHandle.AddrOfPinnedObject(), _outputPtrsHandle.AddrOfPinnedObject(), sampleCount);
         }
 
         public void Reset()
@@ -349,6 +345,11 @@ namespace NoIDSoftwork.EffectProcessor.Effects
 
         private void FreeBufferPins()
         {
+            if (_inputPtrsHandle.IsAllocated) _inputPtrsHandle.Free();
+            if (_outputPtrsHandle.IsAllocated) _outputPtrsHandle.Free();
+            _inputPtrs = null;
+            _outputPtrs = null;
+
             if (_inputPinHandles != null)
             {
                 foreach (var h in _inputPinHandles)

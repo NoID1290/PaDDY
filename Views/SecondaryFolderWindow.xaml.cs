@@ -24,6 +24,7 @@ namespace PaDDY.Views
         private readonly float _outputVolume;
         private readonly float _listenVolume;
         private readonly Action? _onDataChanged;
+        private readonly List<RecordingEntry> _folderEntries = new();
 
         public SecondaryFolderWindow(
             PadPage page,
@@ -59,20 +60,26 @@ namespace PaDDY.Views
 
         public void RefreshPads()
         {
-            FolderPadsPanel.Children.Clear();
+            _folderEntries.Clear();
 
             var allRecords = _store.GetAll();
-            var allEntries = new List<RecordingEntry>();
+            var folderRecords = Page.IsFavorites
+                ? allRecords.Where(rec => rec.IsFavorite && (string.IsNullOrEmpty(rec.PadPage) || rec.PadPage == Page.Id))
+                : allRecords.Where(rec => rec.PadPage == Page.Id);
 
-            foreach (var rec in allRecords)
+            foreach (var rec in folderRecords)
             {
                 try
                 {
-                    string tempPath = _store.MaterializeToTemp(rec.Id, rec.Codec);
+                    string tempPath = _settings.PreloadAudioCache
+                        ? _store.MaterializeToTemp(rec.Id, rec.Codec)
+                        : string.Empty;
+
                     var entry = new RecordingEntry
                     {
                         RecordingId = rec.Id,
                         FilePath = tempPath,
+                        Codec = rec.Codec,
                         DisplayName = rec.DisplayName,
                         Duration = TimeSpan.FromMilliseconds(rec.DurationMs),
                         CreatedAt = rec.CreatedAt,
@@ -85,39 +92,38 @@ namespace PaDDY.Views
                         GainDb = rec.GainDb,
                         PadColor = rec.PadColor
                     };
-                    allEntries.Add(entry);
+                    _folderEntries.Add(entry);
                 }
                 catch { }
             }
 
-            List<RecordingEntry> matchingEntries;
+            ApplySearchFilter();
+        }
 
-            if (Page.IsFavorites)
-            {
-                matchingEntries = allEntries.Where(e => e.IsFavorite && (string.IsNullOrEmpty(e.PadPage) || e.PadPage == Page.Id)).ToList();
-            }
-            else
-            {
-                matchingEntries = allEntries.Where(e => e.PadPage == Page.Id).ToList();
-            }
+        private void ApplySearchFilter()
+        {
+            FolderPadsPanel.Children.Clear();
 
-            string filter = SearchTextBox?.Text?.Trim().ToLowerInvariant() ?? string.Empty;
-            if (!string.IsNullOrEmpty(filter))
-            {
-                matchingEntries = matchingEntries
-                    .Where(e => (e.DisplayName ?? string.Empty).ToLowerInvariant().Contains(filter))
-                    .ToList();
-            }
+            string filter = SearchTextBox?.Text?.Trim() ?? string.Empty;
+            var matchingEntries = string.IsNullOrEmpty(filter)
+                ? _folderEntries
+                : _folderEntries.Where(e => (e.DisplayName ?? string.Empty).Contains(filter, StringComparison.OrdinalIgnoreCase)).ToList();
 
             ItemCountLabel.Text = $"— {matchingEntries.Count} items";
 
             RecordingPadButton.SuppressEntranceAnimation++;
-            foreach (var entry in matchingEntries)
+            try
             {
-                var btn = CreatePadButton(entry);
-                FolderPadsPanel.Children.Add(btn);
+                foreach (var entry in matchingEntries)
+                {
+                    var btn = CreatePadButton(entry);
+                    FolderPadsPanel.Children.Add(btn);
+                }
             }
-            RecordingPadButton.SuppressEntranceAnimation--;
+            finally
+            {
+                RecordingPadButton.SuppressEntranceAnimation--;
+            }
         }
 
         private RecordingPadButton CreatePadButton(RecordingEntry entry)
@@ -125,6 +131,7 @@ namespace PaDDY.Views
             var btn = new RecordingPadButton
             {
                 Margin = new Thickness(6),
+                Store = _store,
                 OutputDeviceIndex = _outputDeviceIndex,
                 ListenDeviceIndex = _listenDeviceIndex,
                 TrimEditorOutputDeviceIndex = _settings.TrimEditorOutputDeviceIndex,
@@ -142,6 +149,7 @@ namespace PaDDY.Views
                 if (s is RecordingPadButton b && b.Entry != null && !string.IsNullOrEmpty(b.Entry.RecordingId))
                 {
                     _store.Delete(b.Entry.RecordingId);
+                    _folderEntries.Remove(b.Entry);
                     FolderPadsPanel.Children.Remove(b);
                     ItemCountLabel.Text = $"— {FolderPadsPanel.Children.Count} items";
                     _onDataChanged?.Invoke();
@@ -172,6 +180,7 @@ namespace PaDDY.Views
                     b.Entry.IsFavorite = false;
                     b.Entry.PadPage = string.Empty;
                     _store.SetPadPage(b.Entry.RecordingId, string.Empty);
+                    _folderEntries.Remove(b.Entry);
                     FolderPadsPanel.Children.Remove(b);
                     ItemCountLabel.Text = $"— {FolderPadsPanel.Children.Count} items";
                 }
@@ -237,7 +246,8 @@ namespace PaDDY.Views
                     };
                     string id = _store.Add(displayName, codec, newEntry.Duration, newEntry.CreatedAt, audioBytes);
                     newEntry.RecordingId = id;
-                    newEntry.FilePath = _store.MaterializeToTemp(id, codec);
+                    newEntry.Codec = codec;
+                    newEntry.FilePath = _settings.PreloadAudioCache ? _store.MaterializeToTemp(id, codec) : string.Empty;
                     _store.SetFavorite(id, true);
                     _store.SetPadPage(id, targetPage);
 
@@ -273,7 +283,7 @@ namespace PaDDY.Views
             bool hasText = !string.IsNullOrEmpty(SearchTextBox.Text);
             SearchPlaceholder.Visibility = hasText ? Visibility.Collapsed : Visibility.Visible;
             ClearSearchBtn.Visibility = hasText ? Visibility.Visible : Visibility.Collapsed;
-            RefreshPads();
+            ApplySearchFilter();
         }
 
         private void ClearSearchBtn_Click(object sender, RoutedEventArgs e)

@@ -40,7 +40,8 @@ public sealed class EqualizerEffect : IAudioEffect
     private double[,] _s1 = new double[NumBands, 2];
     private double[,] _s2 = new double[NumBands, 2];
 
-    private double[] _lastGainDb = new double[NumBands];
+    private readonly double[] _lastGainDb = new double[NumBands];
+    private readonly double[] _gainsScratch = new double[NumBands];
     private int _lastSampleRate;
 
     public void Reset()
@@ -51,16 +52,20 @@ public sealed class EqualizerEffect : IAudioEffect
 
     public void ProcessBuffer(float[] buffer, int offset, int count, int channels, int sampleRate)
     {
-        if (channels < 1 || count <= 0) return;
+        if (channels < 1 || count <= 0 || sampleRate <= 0) return;
 
-        double[] gains = { SubBassDb, BassDb, MidDb, PresenceDb, TrebleDb };
+        _gainsScratch[0] = SubBassDb;
+        _gainsScratch[1] = BassDb;
+        _gainsScratch[2] = MidDb;
+        _gainsScratch[3] = PresenceDb;
+        _gainsScratch[4] = TrebleDb;
 
-        if (_lastSampleRate != sampleRate || !GainsMatch(gains))
+        if (_lastSampleRate != sampleRate || !GainsMatch(_gainsScratch))
         {
             _lastSampleRate = sampleRate;
             for (int b = 0; b < NumBands; b++)
-                ComputeBiquad(b, gains[b], sampleRate);
-            Array.Copy(gains, _lastGainDb, NumBands);
+                ComputeBiquad(b, _gainsScratch[b], sampleRate);
+            Array.Copy(_gainsScratch, _lastGainDb, NumBands);
         }
 
         // Expand state storage if channel count increased
@@ -107,9 +112,10 @@ public sealed class EqualizerEffect : IAudioEffect
         // Audio EQ Cookbook — peaking EQ filter
         double clampedGain = Math.Clamp(gainDb, -12.0, 12.0);
         (double freq, double q) = BandDefs[band];
+        double safeFreq = Math.Min(freq, sampleRate * 0.45);
 
         double A = Math.Pow(10.0, clampedGain / 40.0);
-        double w0 = 2.0 * Math.PI * freq / sampleRate;
+        double w0 = 2.0 * Math.PI * safeFreq / sampleRate;
         double cosW0 = Math.Cos(w0);
         double alpha = Math.Sin(w0) / (2.0 * q);
 

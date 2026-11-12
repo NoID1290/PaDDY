@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
 using System.Text;
@@ -21,6 +23,16 @@ namespace PaDDY.Services
     /// </summary>
     public sealed class SpeechRecognitionService : IDisposable
     {
+        private static readonly SemaphoreSlim _downloadGate = new(1, 1);
+        private static readonly HashSet<string> StopWords = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "with",
+            "of", "by", "from", "up", "about", "into", "over", "after", "is", "are", "was",
+            "were", "be", "been", "being", "have", "has", "had", "do", "does", "did", "i",
+            "you", "he", "she", "it", "we", "they", "this", "that", "these", "those"
+        };
+        private static readonly char[] TagSeparators = { ' ', ',', '.', '!', '?', ';', ':', '-', '_', '"', '\'', '\r', '\n' };
+
         private readonly SemaphoreSlim _gate = new(1, 1);
         private WhisperFactory? _factory;
         private string? _loadedModelKey;
@@ -117,18 +129,24 @@ namespace PaDDY.Services
 
         public static async Task DownloadModelAsync(string? model, IProgress<(double Percent, string StatusText)>? progress, CancellationToken ct = default)
         {
+            await _downloadGate.WaitAsync(ct).ConfigureAwait(false);
             GgmlType type = MapModel(model);
             string fileName = ModelFileName(type);
             string appDataPath = Path.Combine(ModelsFolder, fileName);
             string tmp = appDataPath + ".part";
 
-            ActiveDownloadingModel = model;
-            ActiveDownloadPercent = -1;
-            ActiveDownloadStatusText = $"Downloading {model} model...";
-            DownloadProgressUpdated?.Invoke(model ?? string.Empty, ActiveDownloadPercent, ActiveDownloadStatusText);
-
             try
             {
+                if (File.Exists(appDataPath))
+                    return;
+
+                Directory.CreateDirectory(ModelsFolder);
+
+                ActiveDownloadingModel = model;
+                ActiveDownloadPercent = -1;
+                ActiveDownloadStatusText = $"Downloading {model} model...";
+                DownloadProgressUpdated?.Invoke(model ?? string.Empty, ActiveDownloadPercent, ActiveDownloadStatusText);
+
                 string urlType = type switch
                 {
                     GgmlType.Tiny => "tiny",
@@ -139,54 +157,60 @@ namespace PaDDY.Services
                 };
                 string url = $"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{urlType}.bin";
 
-                using var httpClient = new HttpClient();
+                using var httpClient = new HttpClient { Timeout = TimeSpan.FromMinutes(30) };
                 using var response = await httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
 
                 long? totalBytes = response.Content.Headers.ContentLength;
-                using var modelStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                await using var modelStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
 
-                using var fileWriter = File.Create(tmp);
-                byte[] buffer = new byte[81920];
-                int read;
-                long totalRead = 0;
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                long lastReportTime = 0;
-                long lastReportBytes = 0;
-
-                while ((read = await modelStream.ReadAsync(buffer, 0, buffer.Length, ct).ConfigureAwait(false)) > 0)
+                await using (var fileWriter = File.Create(tmp))
                 {
-                    await fileWriter.WriteAsync(buffer, 0, read, ct).ConfigureAwait(false);
-                    totalRead += read;
+                    byte[] buffer = new byte[81920];
+                    int read;
+                    long totalRead = 0;
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    long lastReportTime = 0;
+                    long lastReportBytes = 0;
 
-                    if (sw.ElapsedMilliseconds - lastReportTime > 250)
+                    while ((read = await modelStream.ReadAsync(buffer, 0, buffer.Length, ct).ConfigureAwait(false)) > 0)
                     {
-                        double percent = totalBytes.HasValue ? (double)totalRead / totalBytes.Value : -1;
+                        await fileWriter.WriteAsync(buffer, 0, read, ct).ConfigureAwait(false);
+                        totalRead += read;
 
-                        double elapsedSec = (sw.ElapsedMilliseconds - lastReportTime) / 1000.0;
-                        double bytesPerSec = elapsedSec > 0 ? (totalRead - lastReportBytes) / elapsedSec : 0;
+                        if (sw.ElapsedMilliseconds - lastReportTime > 250)
+                        {
+                            double percent = totalBytes.HasValue ? (double)totalRead / totalBytes.Value : -1;
 
-                        string speed = bytesPerSec > 1048576
-                            ? $"{(bytesPerSec / 1048576):F1} MB/s"
-                            : $"{(bytesPerSec / 1024):F1} KB/s";
+                            double elapsedSec = (sw.ElapsedMilliseconds - lastReportTime) / 1000.0;
+                            double bytesPerSec = elapsedSec > 0 ? (totalRead - lastReportBytes) / elapsedSec : 0;
 
-                        string dataInfo = totalBytes.HasValue
-                            ? $"{(totalRead / 1048576.0):F1} / {(totalBytes.Value / 1048576.0):F1} MB"
-                            : $"{(totalRead / 1048576.0):F1} MB";
+                            string speed = bytesPerSec > 1048576
+                                ? $"{(bytesPerSec / 1048576):F1} MB/s"
+                                : $"{(bytesPerSec / 1024):F1} KB/s";
 
-                        string statusMsg = $"Downloading {model} model... {dataInfo} ({speed})";
-                        ActiveDownloadPercent = percent;
-                        ActiveDownloadStatusText = statusMsg;
+                            string dataInfo = totalBytes.HasValue
+                                ? $"{(totalRead / 1048576.0):F1} / {(totalBytes.Value / 1048576.0):F1} MB"
+                                : $"{(totalRead / 1048576.0):F1} MB";
 
-                        progress?.Report((percent, statusMsg));
-                        DownloadProgressUpdated?.Invoke(model ?? string.Empty, percent, statusMsg);
+                            string statusMsg = $"Downloading {model} model... {dataInfo} ({speed})";
+                            ActiveDownloadPercent = percent;
+                            ActiveDownloadStatusText = statusMsg;
 
-                        lastReportTime = sw.ElapsedMilliseconds;
-                        lastReportBytes = totalRead;
+                            progress?.Report((percent, statusMsg));
+                            DownloadProgressUpdated?.Invoke(model ?? string.Empty, percent, statusMsg);
+
+                            lastReportTime = sw.ElapsedMilliseconds;
+                            lastReportBytes = totalRead;
+                        }
                     }
                 }
-                fileWriter.Close();
                 File.Move(tmp, appDataPath, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
             }
             finally
             {
@@ -194,6 +218,7 @@ namespace PaDDY.Services
                 ActiveDownloadPercent = -1;
                 ActiveDownloadStatusText = string.Empty;
                 DownloadProgressUpdated?.Invoke(model ?? string.Empty, -1, string.Empty);
+                _downloadGate.Release();
             }
         }
 
@@ -276,21 +301,14 @@ namespace PaDDY.Services
             if (string.IsNullOrWhiteSpace(text))
                 return string.Empty;
 
-            var stopWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
-                "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "with",
-                "of", "by", "from", "up", "about", "into", "over", "after", "is", "are", "was",
-                "were", "be", "been", "being", "have", "has", "had", "do", "does", "did", "i",
-                "you", "he", "she", "it", "we", "they", "this", "that", "these", "those"
-            };
-
-            var words = text.Split(new[] { ' ', ',', '.', '!', '?', ';', ':', '-', '_', '"', '\'', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            var tags = new List<string>();
+            var words = text.Split(TagSeparators, StringSplitOptions.RemoveEmptyEntries);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var tags = new List<string>(Math.Min(words.Length, 32));
 
             foreach (var w in words)
             {
                 string clean = w.Trim().ToLowerInvariant();
-                if (clean.Length >= 2 && !stopWords.Contains(clean) && !tags.Contains(clean))
+                if (clean.Length >= 2 && !StopWords.Contains(clean) && seen.Add(clean))
                 {
                     tags.Add(clean);
                 }
@@ -342,12 +360,21 @@ namespace PaDDY.Services
                 }
                 else
                 {
+                    Directory.CreateDirectory(ModelsFolder);
                     using var modelStream = await WhisperGgmlDownloader.Default
                         .GetGgmlModelAsync(type, cancellationToken: ct).ConfigureAwait(false);
                     string tmp = appDataPath + ".part";
-                    using (var fileWriter = File.Create(tmp))
-                        await modelStream.CopyToAsync(fileWriter, ct).ConfigureAwait(false);
-                    File.Move(tmp, appDataPath, overwrite: true);
+                    try
+                    {
+                        await using (var fileWriter = File.Create(tmp))
+                            await modelStream.CopyToAsync(fileWriter, ct).ConfigureAwait(false);
+                        File.Move(tmp, appDataPath, overwrite: true);
+                    }
+                    catch
+                    {
+                        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                        throw;
+                    }
                     finalModelPath = appDataPath;
                 }
 
@@ -430,26 +457,35 @@ namespace PaDDY.Services
                 : new WdlResamplingSampleProvider(source, 16000);
 
             int channels = resampled.WaveFormat.Channels;
-            var mono = new System.Collections.Generic.List<float>(16000 * 8);
-            var buffer = new float[16000 * channels];
-            int read;
-            while ((read = resampled.Read(buffer, 0, buffer.Length)) > 0)
+            int estimatedSamples = (int)Math.Clamp(reader.TotalTime.TotalSeconds * 16000.0 + 1024, 16000 * 2, 16000 * 600);
+            var mono = new List<float>(estimatedSamples);
+            int bufSize = 16000 * channels;
+            var buffer = ArrayPool<float>.Shared.Rent(bufSize);
+            try
             {
-                if (channels == 1)
+                int read;
+                while ((read = resampled.Read(buffer, 0, bufSize)) > 0)
                 {
-                    for (int i = 0; i < read; i++)
-                        mono.Add(buffer[i]);
-                }
-                else
-                {
-                    for (int i = 0; i + channels <= read; i += channels)
+                    if (channels == 1)
                     {
-                        float sum = 0f;
-                        for (int c = 0; c < channels; c++)
-                            sum += buffer[i + c];
-                        mono.Add(sum / channels);
+                        for (int i = 0; i < read; i++)
+                            mono.Add(buffer[i]);
+                    }
+                    else
+                    {
+                        for (int i = 0; i + channels <= read; i += channels)
+                        {
+                            float sum = 0f;
+                            for (int c = 0; c < channels; c++)
+                                sum += buffer[i + c];
+                            mono.Add(sum / channels);
+                        }
                     }
                 }
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(buffer);
             }
 
             return mono.ToArray();

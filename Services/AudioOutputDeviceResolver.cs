@@ -21,7 +21,7 @@ namespace PaDDY.Services
         public static IWavePlayer CreatePlayer(int deviceIndex, int latencyMs = 100, AudioEngineType? engine = null)
         {
             var targetEngine = engine ?? ActiveAudioEngine;
-            var device = ResolveRenderDevice(deviceIndex);
+            using var device = ResolveRenderDevice(deviceIndex);
             string? friendlyName = device?.FriendlyName;
 
             return AudioPlayerFactory.CreatePlayer(targetEngine, deviceIndex, latencyMs, friendlyName);

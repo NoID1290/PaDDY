@@ -72,11 +72,18 @@ namespace PaDDY.Services
         /// <summary>Input gain multiplier 0.0–1.0. Applied to captured samples before metering and recording.</summary>
         public float InputGain { get; set; } = 0.8f;
 
+        private int _clipSeq;
+
         /// <summary>
         /// Optional effect chain applied to each captured buffer after gain but before recording.
         /// Set to null to bypass all effects.
         /// </summary>
-        public IEffectChain? CaptureEffectChain { get; set; }
+        public IEffectChain? CaptureEffectChain
+        {
+            get => _captureEffectChain;
+            set => _captureEffectChain = value;
+        }
+        private volatile IEffectChain? _captureEffectChain;
 
         /// <summary>Current active capture format, if monitoring is running.</summary>
         public WaveFormat? CurrentCaptureFormat => _captureFormat;
@@ -140,10 +147,14 @@ namespace PaDDY.Services
         public static List<(string Id, string Name)> GetLoopbackDevices()
         {
             using var enumerator = new MMDeviceEnumerator();
-            return enumerator
-                .EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active)
-                .Select(d => (d.ID, d.FriendlyName))
-                .ToList();
+            var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+            var list = new List<(string Id, string Name)>(devices.Count);
+            foreach (var d in devices)
+            {
+                using (d)
+                    list.Add((d.ID, d.FriendlyName));
+            }
+            return list;
         }
 
         // â”€â”€ Start / Stop â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -157,7 +168,16 @@ namespace PaDDY.Services
 
         public void Start(int microphoneDeviceIndex, CaptureSourceMode sourceMode, string? loopbackDeviceId)
         {
-            if (_captureIn != null) Stop();
+            _suppressDataAvailable = true;
+            if (_captureIn != null)
+            {
+                var prev = _captureIn;
+                _captureIn = null;
+                prev.DataAvailable -= OnDataAvailable;
+                prev.RecordingStopped -= OnRecordingStopped;
+                try { prev.StopRecording(); } catch { }
+                try { prev.Dispose(); } catch { }
+            }
 
             _suppressDataAvailable = false;
 
@@ -187,7 +207,18 @@ namespace PaDDY.Services
 
             _captureIn.DataAvailable += OnDataAvailable;
             _captureIn.RecordingStopped += OnRecordingStopped;
-            _captureIn.StartRecording();
+            try
+            {
+                _captureIn.StartRecording();
+            }
+            catch
+            {
+                _captureIn.DataAvailable -= OnDataAvailable;
+                _captureIn.RecordingStopped -= OnRecordingStopped;
+                _captureIn = null;
+                try { capture.Dispose(); } catch { }
+                throw;
+            }
         }
 
         public void Stop()
@@ -330,7 +361,6 @@ namespace PaDDY.Services
                 if (!IsCodecCompatibleWithFormat(requestedCodec, format, out string incompatibilityReason))
                 {
                     codecToUse = "wav";
-                    RecordCodec = "wav";
                     CodecCompatibilityWarning?.Invoke(
                         $"{requestedCodec.ToUpperInvariant()} is not compatible with current input format ({format.SampleRate} Hz, {format.Channels} channel(s)). {incompatibilityReason} Falling back to WAV.");
                 }
@@ -338,19 +368,20 @@ namespace PaDDY.Services
                 if (codecToUse != "wav" && format.Channels > 2)
                 {
                     codecToUse = "wav";
-                    RecordCodec = "wav";
                     CodecCompatibilityWarning?.Invoke(
                         $"{requestedCodec.ToUpperInvariant()} is not compatible with current input format ({format.SampleRate} Hz, {format.Channels} channel(s)). Multichannel input is currently supported only with WAV. Falling back to WAV.");
                 }
 
-                string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                int seq = System.Threading.Interlocked.Increment(ref _clipSeq);
+                string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
                 string folder = Path.IsPathRooted(SaveFolder)
                     ? SaveFolder
                     : Path.Combine(AppDataPaths.AppDataRoot, SaveFolder);
                 Directory.CreateDirectory(folder);
                 string ext = StreamingRecorderFactory.ExtensionFor(codecToUse);
-                string filePath = Path.Combine(folder, $"Recording_{timestamp}.{ext}");
+                string filePath = Path.Combine(folder, $"Recording_{timestamp}_{seq}.{ext}");
 
+                try { _recorder.Dispose(); } catch { }
                 _recorder = StreamingRecorderFactory.Create(codecToUse);
                 _recorder.BeginRecording(filePath, format);
 
@@ -521,9 +552,13 @@ namespace PaDDY.Services
 
             if (path != null && File.Exists(path) && duration.TotalMilliseconds > 200)
             {
+                string extCodec = Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
+                if (string.IsNullOrEmpty(extCodec)) extCodec = "wav";
+
                 RecordingCompleted?.Invoke(new RecordingEntry
                 {
                     FilePath = path,
+                    Codec = extCodec,
                     Duration = duration
                 });
             }
@@ -535,6 +570,12 @@ namespace PaDDY.Services
 
         private void OnRecordingStopped(object? sender, StoppedEventArgs e)
         {
+            if (!ReferenceEquals(sender, _captureIn))
+            {
+                try { (sender as IDisposable)?.Dispose(); } catch { }
+                return;
+            }
+
             if (_isRecording)
                 FinaliseClip();
 

@@ -426,7 +426,7 @@
                                 </Grid>
 
                                 <!-- Trim Selection Bar & Handles -->
-                                <Grid Grid.Row="1">
+                                <Grid x:Name="TrimBarGrid" Grid.Row="1">
                                     <Border Background="{DynamicResource InputBgBrush}" BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1" CornerRadius="4"/>
 
                                     <!-- Left Trim Handle -->
@@ -941,7 +941,7 @@
                                                 <Grid Margin="0,3">
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="88"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto" MinWidth="48"/></Grid.ColumnDefinitions>
                                                     <TextBlock Text="Drive" FontSize="10.5" Foreground="{DynamicResource SecondaryTextBrush}" VerticalAlignment="Center"/>
-                                                    <Slider Grid.Column="1" x:Name="RemasterDriveSlider" Minimum="1" Maximum="10" Value="1.0" Height="24" Margin="4,0" ValueChanged="EffectSlider_Changed"/>
+                                                    <Slider Grid.Column="1" x:Name="RemasterDriveSlider" Minimum="0" Maximum="1" TickFrequency="0.05" Value="0.15" Height="24" Margin="4,0" ValueChanged="EffectSlider_Changed"/>
                                                     <Border Grid.Column="2" Style="{StaticResource ValueBadge}"><TextBlock x:Name="RemasterDriveLabel" Text="1.00" Foreground="{DynamicResource AccentGreenBrush}" FontSize="9.5" FontWeight="Bold" HorizontalAlignment="Center"/></Border>
                                                 </Grid>
                                                 <Grid Margin="0,3">

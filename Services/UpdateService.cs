@@ -132,12 +132,14 @@ namespace PaDDY.Services
                 {
                     if (document.RootElement.ValueKind == JsonValueKind.Array)
                     {
+                        UpdateCheckResult? best = null;
                         foreach (var releaseElement in document.RootElement.EnumerateArray())
                         {
                             var result = ParseReleaseElement(releaseElement);
-                            if (result != null)
-                                return result;
+                            if (result != null && (best == null || result.LatestVersion > best.LatestVersion))
+                                best = result;
                         }
+                        return best;
                     }
                 }
                 else
@@ -180,26 +182,29 @@ namespace PaDDY.Services
                 long totalBytes = response.Content.Headers.ContentLength ?? expectedSize;
                 if (totalBytes <= 0) totalBytes = expectedSize;
 
+                string partPath = InstallerDownloadPath + ".part";
                 await using var contentStream = await response.Content.ReadAsStreamAsync(ct);
-                await using var fileStream = new FileStream(InstallerDownloadPath,
-                    FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
-
-                var buffer = new byte[81920];
-                long bytesRead = 0;
-                int read;
-
-                while ((read = await contentStream.ReadAsync(buffer, ct)) > 0)
+                await using (var fileStream = new FileStream(partPath,
+                    FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
                 {
-                    await fileStream.WriteAsync(buffer.AsMemory(0, read), ct);
-                    bytesRead += read;
+                    var buffer = new byte[81920];
+                    long bytesRead = 0;
+                    int read;
 
-                    if (totalBytes > 0)
+                    while ((read = await contentStream.ReadAsync(buffer, ct)) > 0)
                     {
-                        double fraction = (double)bytesRead / totalBytes;
-                        DownloadProgressChanged?.Invoke(Math.Min(fraction, 1.0));
+                        await fileStream.WriteAsync(buffer.AsMemory(0, read), ct);
+                        bytesRead += read;
+
+                        if (totalBytes > 0)
+                        {
+                            double fraction = (double)bytesRead / totalBytes;
+                            DownloadProgressChanged?.Invoke(Math.Min(fraction, 1.0));
+                        }
                     }
                 }
 
+                File.Move(partPath, InstallerDownloadPath, overwrite: true);
                 DownloadProgressChanged?.Invoke(1.0);
                 Console.WriteLine($"[UpdateService] Downloaded installer: {InstallerDownloadPath}");
                 return InstallerDownloadPath;
@@ -207,6 +212,7 @@ namespace PaDDY.Services
             catch (Exception ex)
             {
                 Console.WriteLine($"[UpdateService] Download failed: {ex.Message}");
+                TryDeleteFile(InstallerDownloadPath + ".part");
                 TryDeleteFile(InstallerDownloadPath);
                 return null;
             }
@@ -334,10 +340,14 @@ namespace PaDDY.Services
             }
 
             // Give the installer a moment to start, then shut down
-            System.Windows.Application.Current.Dispatcher.InvokeAsync(() =>
+            var app = System.Windows.Application.Current;
+            if (app != null)
             {
-                System.Windows.Application.Current.Shutdown();
-            });
+                app.Dispatcher.InvokeAsync(() =>
+                {
+                    app.Shutdown();
+                });
+            }
         }
 
         // ── Restore (post-update) ────────────────────────────────────────────────
@@ -415,6 +425,10 @@ namespace PaDDY.Services
             string normalized = tagName.Trim();
             if (normalized.StartsWith("v", StringComparison.OrdinalIgnoreCase))
                 normalized = normalized[1..];
+
+            int plusIndex = normalized.IndexOf('+');
+            if (plusIndex >= 0)
+                normalized = normalized[..plusIndex];
 
             string basePart = normalized;
             int preReleaseNum = 99999; // Default for official releases without pre-release suffix

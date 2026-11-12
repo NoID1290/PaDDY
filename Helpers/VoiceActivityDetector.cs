@@ -89,8 +89,11 @@ public sealed class VoiceActivityDetector : IDisposable
     private readonly object _lock = new();
     private int _voiceSampleCount = 0;
     private float _outputConfidence = 0f;
-    private int _lastSampleCount = 0;
     private float _fftOverlapFactor = 0.5f;
+    private int _allocatedFftSize;
+    private double[] _hannWindow = [];
+    private double[] _fftReal = [];
+    private double[] _fftImag = [];
     private bool _disposed;
 
     /// <summary>
@@ -126,149 +129,216 @@ public sealed class VoiceActivityDetector : IDisposable
     {
         lock (_lock)
         {
-            _lastSampleCount = sampleRate / (FftSize / SmoothingWindowSamples);
+            SampleRate = sampleRate > 0 ? sampleRate : 48000;
             _fftOverlapFactor = 0.5f;
+            EnsureFftBuffersLocked();
+        }
+    }
+
+    private void EnsureFftBuffersLocked()
+    {
+        // Round FftSize up/clamp to a valid power of two in [256, 8192]
+        int target = 1;
+        int requested = Math.Clamp(FftSize, 256, 8192);
+        while (target < requested && target < 8192)
+            target <<= 1;
+
+        if (_allocatedFftSize == target && _hannWindow.Length == target)
+            return;
+
+        _allocatedFftSize = target;
+        _hannWindow = new double[target];
+        _fftReal = new double[target];
+        _fftImag = new double[target];
+        for (int i = 0; i < target; i++)
+        {
+            _hannWindow[i] = 0.5 * (1.0 - Math.Cos(2.0 * Math.PI * i / (target - 1)));
         }
     }
 
     /// <summary>
     /// Process audio buffer and update voice activity detection.
-    /// Returns whether voice activity was detected above threshold.
+    /// Returns smoothed voice activity confidence (0.0 - 1.0).
     /// </summary>
     public float ProcessBuffer(float[] buffer, int offset, int count, int channels, int sampleRate)
     {
-        if (buffer == null || count <= 0) return 0f;
+        if (buffer == null || count <= 0 || channels <= 0 || sampleRate <= 0) return 0f;
 
-        // Handle sample rate changes
-        if (SampleRate != sampleRate)
+        lock (_lock)
         {
-            lock (_lock)
+            if (_disposed) return 0f;
+
+            if (SampleRate != sampleRate || _allocatedFftSize == 0 || FftSize != _allocatedFftSize)
             {
                 SampleRate = sampleRate;
-                Initialize(channels, sampleRate);
+                EnsureFftBuffersLocked();
             }
-        }
 
-        // Get window function coefficients
-        float[] window = GetHannWindow(FftSize / 2);
+            int n = _allocatedFftSize;
+            int totalFrames = Math.Min(count, buffer.Length - offset) / channels;
+            if (totalFrames <= 0) return _outputConfidence;
 
-        // Calculate hop size for overlap-add processing
-        int hopSize = (int)(FftSize * _fftOverlapFactor);
+            int hopFrames = Math.Max(1, (int)(n * _fftOverlapFactor));
+            int halfBins = n / 2;
+            float binWidthHz = (float)sampleRate / n;
 
-        // Accumulators across all channels
-        float voiceEnergy = 0f;
-        float voiceWeighting = 0f;
-        float nonVoiceEnergy = 0f;
-        float bassEnergy = 0f;
-        int bassBins = Math.Max(2, (int)(150.0 / ((float)sampleRate / (2.0 * (FftSize / 2)))));
+            double voiceEnergy = 0.0;
+            double voiceWeighting = 0.0;
+            double nonVoiceEnergy = 0.0;
+            double nonVoiceBins = 0.0;
+            double bassEnergy = 0.0;
+            double bassBins = 0.0;
+            double sumSq = 0.0;
+            int totalAnalyzedFrames = 0;
 
-        // Process in overlapping FFT windows (simplified magnitude calculation)
-        for (int i = 0; i < count && offset + i * hopSize < count; i++)
-        {
-            int windowOffset = offset + i * hopSize;
-            float windowIdx = windowOffset;
-
-            while (windowIdx < offset + count)
+            for (int frameStart = 0; frameStart < totalFrames; frameStart += hopFrames)
             {
-                int idx = (int)windowIdx;
-
-                if (idx >= channels && idx <= offset + count - 1)
+                int windowFrames = Math.Min(n, totalFrames - frameStart);
+                for (int i = 0; i < windowFrames; i++)
                 {
-                    // Process each channel at this time index
+                    double mono = 0.0;
+                    int sampleBase = offset + (frameStart + i) * channels;
                     for (int ch = 0; ch < channels; ch++)
                     {
-                        int sampleIdx = idx + ch * Math.Min(count, offset + channels);
-                        float sample = buffer[sampleIdx];
-
-                        // Calculate frequency of this bin
-                        int numBins = FftSize / 2;
-                        float binWidthHz = (float)(sampleRate / (2.0f * numBins));
-                        int binIdx = idx - offset;
-                        float freqAtBin = binIdx * binWidthHz;
-
-                        // Get magnitude at this frequency (simplified)
-                        float absSample = Math.Abs(sample);
-                        float weight = 1.0f;
-
-                        // Emphasize formant regions important for speech
-                        if ((voiceStartHz < freqAtBin && freqAtBin < 900f)) weight *= 1.5f;   // F1 region
-                        else if ((voiceStartHz < freqAtBin && freqAtBin < 2200f)) weight *= 1.2f; // F2 region
-                        else if ((voiceStartHz < freqAtBin && freqAtBin < 3000f)) weight *= 1.4f;   // F3 region
-
-                        float freq = Math.Clamp(freqAtBin, 85f, 3000f);
-
-                        voiceEnergy += absSample * absSample * weight;
-                        voiceWeighting += weight;
-
-                        // Check for bass-heavy content
-                        if (freq < bassBins * binWidthHz)
-                        {
-                            if (absSample > 0.15f)
-                                bassEnergy += absSample * absSample;
-                        }
+                        mono += buffer[sampleBase + ch];
                     }
+                    mono /= channels;
+                    sumSq += mono * mono;
+                    totalAnalyzedFrames++;
+                    _fftReal[i] = mono * _hannWindow[i];
+                    _fftImag[i] = 0.0;
+                }
+                for (int i = windowFrames; i < n; i++)
+                {
+                    _fftReal[i] = 0.0;
+                    _fftImag[i] = 0.0;
                 }
 
-                windowIdx += hopSize;
+                ComputeFft(_fftReal, _fftImag, n);
+
+                for (int bin = 1; bin < halfBins; bin++)
+                {
+                    float freqAtBin = bin * binWidthHz;
+                    double mag2 = _fftReal[bin] * _fftReal[bin] + _fftImag[bin] * _fftImag[bin];
+
+                    if (freqAtBin >= voiceStartHz && freqAtBin <= voiceEndHz)
+                    {
+                        float weight = 1.0f;
+                        if (freqAtBin >= 300f && freqAtBin < 900f) weight = 1.5f;       // F1 region
+                        else if (freqAtBin >= 900f && freqAtBin < 2200f) weight = 1.2f; // F2 region
+                        else if (freqAtBin >= 2200f) weight = 1.4f;                     // F3 region
+
+                        voiceEnergy += mag2 * weight;
+                        voiceWeighting += weight;
+                    }
+                    else
+                    {
+                        nonVoiceEnergy += mag2;
+                        nonVoiceBins += 1.0;
+                    }
+
+                    if (freqAtBin < 150f)
+                    {
+                        bassEnergy += mag2;
+                        bassBins += 1.0;
+                    }
+                }
             }
+
+            double rms = totalAnalyzedFrames > 0 ? Math.Sqrt(sumSq / totalAnalyzedFrames) : 0.0;
+            double voiceAvg = voiceWeighting > 0.0 ? voiceEnergy / voiceWeighting : 0.0;
+            double nonVoiceAvg = nonVoiceBins > 0.0 ? nonVoiceEnergy / nonVoiceBins : 0.0;
+            double totalEnergy = voiceAvg + nonVoiceAvg;
+
+            float spectralRatio = (totalEnergy > 1e-9 && rms > 1e-4)
+                ? (float)(voiceAvg / (totalEnergy + 1e-9))
+                : 0f;
+
+            double bassAvg = bassBins > 0.0 ? bassEnergy / bassBins : 0.0;
+            float bassRatio = totalEnergy > 1e-9 ? (float)(bassAvg / (totalEnergy + bassAvg + 1e-9)) : 0f;
+            float bassPenalty = ((AutoSuppressMusic || Mode == DetectionMode.Strict) && bassRatio >= 0.45f)
+                ? 0.35f
+                : 0f;
+
+            float voiceConfidence = Math.Clamp(spectralRatio - bassPenalty, 0f, 1f);
+
+            if (Mode == DetectionMode.Sensitive)
+                voiceConfidence = Math.Clamp(voiceConfidence * 1.3f, 0f, 1f);
+            else if (Mode == DetectionMode.Strict)
+                voiceConfidence *= 0.8f;
+
+            const float decay = 0.25f;
+            const float growth = 0.35f;
+
+            if (voiceConfidence > _outputConfidence)
+                _outputConfidence += (voiceConfidence - _outputConfidence) * growth;
+            else
+                _outputConfidence -= (_outputConfidence - voiceConfidence) * decay;
+
+            _outputConfidence = Math.Clamp(_outputConfidence, 0f, 1f);
+            PeakConfidence = Math.Max(PeakConfidence, _outputConfidence);
+
+            if (_outputConfidence >= ConfidenceThreshold)
+            {
+                _voiceSampleCount++;
+            }
+            else if (_voiceSampleCount > 0)
+            {
+                _voiceSampleCount = Math.Max(0, _voiceSampleCount - 1);
+            }
+
+            return _outputConfidence;
         }
-
-        // Normalize energies
-        float voiceAvg = voiceWeighting > 0 ? voiceEnergy / voiceWeighting : 0f;
-        float nonVoiceBins = Math.Max(1, (FftSize / 2) - (int)(3000.0 / ((float)sampleRate / (2.0 * (FftSize / 2)))));
-        float nonVoiceAvg = nonVoiceBins > 0 ? nonVoiceEnergy / nonVoiceBins : 0f;
-        float bassDensity = bassBins > 0 ? bassEnergy / bassBins : 0f;
-
-        // Calculate voice-to-non-voice energy ratio (key indicator)
-        float spectralRatio = voiceAvg > 0.01f ? voiceAvg / (voiceAvg + Math.Max(0.01f, nonVoiceAvg)) : 0f;
-
-        // Check for bass-heavy content that indicates music rather than voice
-        float isBassHeavy = bassDensity >= 0.2f ? -0.6f : 0f;
-
-        // Combine scores: higher spectral ratio = more confident voice detection
-        float voiceConfidence = (spectralRatio * 0.6f + isBassHeavy * 0.4f);
-
-        // Apply mode-based adjustments
-        if (Mode == DetectionMode.Sensitive)
-            voiceConfidence *= 1.3f;
-        else if (Mode == DetectionMode.Strict)
-            voiceConfidence *= 0.8f;
-
-        // Update output confidence with smoothing
-        float decay = 0.95f;
-        float growth = 0.1f;
-
-        if (voiceConfidence > _outputConfidence)
-            _outputConfidence += (voiceConfidence - _outputConfidence) * growth;
-        else
-            _outputConfidence -= (_outputConfidence - voiceConfidence) * decay;
-
-        // Track peak confidence
-        PeakConfidence = Math.Max(PeakConfidence, _outputConfidence);
-
-        // Update voice sample count if detected above threshold
-        if (_outputConfidence >= ConfidenceThreshold)
-        {
-            _voiceSampleCount++;
-        }
-
-        return _outputConfidence;
     }
 
     private const float voiceStartHz = 85f;
     private const float voiceEndHz = 3000f;
 
-    /// <summary>
-    /// Get Hann window coefficients for spectral processing.
-    /// </summary>
-    private float[] GetHannWindow(int size)
+    private static void ComputeFft(double[] real, double[] imag, int n)
     {
-        float[] window = new float[size];
-        for (int i = 0; i < size; i++)
+        int j = 0;
+        for (int i = 1; i < n; i++)
         {
-            window[i] = 0.5f * (1f - (float)Math.Cos(2f * Math.PI * i / (size - 1)));
+            int bit = n >> 1;
+            for (; (j & bit) != 0; bit >>= 1)
+                j ^= bit;
+            j ^= bit;
+
+            if (i < j)
+            {
+                (real[i], real[j]) = (real[j], real[i]);
+                (imag[i], imag[j]) = (imag[j], imag[i]);
+            }
         }
-        return window;
+
+        for (int len = 2; len <= n; len <<= 1)
+        {
+            double ang = -2.0 * Math.PI / len;
+            double wLenRe = Math.Cos(ang);
+            double wLenIm = Math.Sin(ang);
+            int halfLen = len >> 1;
+
+            for (int i = 0; i < n; i += len)
+            {
+                double wRe = 1.0;
+                double wIm = 0.0;
+                for (int k = 0; k < halfLen; k++)
+                {
+                    int even = i + k;
+                    int odd = even + halfLen;
+                    double tRe = real[odd] * wRe - imag[odd] * wIm;
+                    double tIm = real[odd] * wIm + imag[odd] * wRe;
+                    real[odd] = real[even] - tRe;
+                    imag[odd] = imag[even] - tIm;
+                    real[even] += tRe;
+                    imag[even] += tIm;
+
+                    double nextWRe = wRe * wLenRe - wIm * wLenIm;
+                    wIm = wRe * wLenIm + wIm * wLenRe;
+                    wRe = nextWRe;
+                }
+            }
+        }
     }
 
     public void Dispose()

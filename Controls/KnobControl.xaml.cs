@@ -140,7 +140,8 @@ namespace PaDDY.Controls
             double radius = 28.0;
             Point center = new Point(32.0, 32.0);
 
-            TrackArc.Data = CreateArcGeometry(center, radius, StartAngle, EndAngle);
+            _cachedTrackGeometry ??= CreateArcGeometry(center, radius, StartAngle, EndAngle);
+            TrackArc.Data = _cachedTrackGeometry;
             ValueArc.Data = norm > 0.001 ? CreateArcGeometry(center, radius, StartAngle, currentAngle) : null;
 
             // Format value text
@@ -190,8 +191,11 @@ namespace PaDDY.Controls
             });
 
             geom.Figures.Add(fig);
+            geom.Freeze();
             return geom;
         }
+
+        private Geometry? _cachedTrackGeometry;
 
         private void OnMouseDown(object sender, MouseButtonEventArgs e)
         {

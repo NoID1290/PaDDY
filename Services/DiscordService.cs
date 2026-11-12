@@ -72,9 +72,11 @@ namespace PaDDY.Services
             }
         }
 
+        private readonly object _syncLock = new();
         private Discord.Discord? _discord;
         private DispatcherTimer? _callbackTimer;
         private bool _isConnecting;
+        private int _connectGeneration;
         private bool _enabled;
         private long _clientId = 461618159171141643; // Default test client ID (Discord Game SDK app)
         private DateTime? _startTimestamp;
@@ -116,12 +118,17 @@ namespace PaDDY.Services
 
         public void Start()
         {
-            if (!_nativeAvailable) return;
-            if (_discord != null || _isConnecting) return;
+            long generation;
+            lock (_syncLock)
+            {
+                if (!_nativeAvailable || _disposed) return;
+                if (_discord != null || _isConnecting) return;
 
-            _isConnecting = true;
-            _startTimestamp = DateTime.UtcNow;
-            _retryTicks = 0;
+                _isConnecting = true;
+                _startTimestamp = DateTime.UtcNow;
+                _retryTicks = 0;
+                generation = ++_connectGeneration;
+            }
 
             // Start a timer to poll callbacks and attempt connection if needed
             if (_callbackTimer == null)
@@ -133,44 +140,57 @@ namespace PaDDY.Services
             _callbackTimer.Start();
 
             // Run initial connection attempt in a background task
-            Task.Run(() =>
-            {
-                TryConnect();
-            });
+            Task.Run(() => TryConnect(generation));
         }
 
         public void Stop()
         {
-            _callbackTimer?.Stop();
-            
-            if (_discord != null)
+            if (_callbackTimer != null)
             {
-                try
-                {
-                    _discord.GetActivityManager().ClearActivity((result) => { });
-                    // Let callbacks run one final time to flush the clear activity call
-                    _discord.RunCallbacks();
-                }
-                catch { }
-
-                try
-                {
-                    _discord.Dispose();
-                }
-                catch { }
-                _discord = null;
+                if (_callbackTimer.Dispatcher.CheckAccess())
+                    _callbackTimer.Stop();
+                else
+                    _callbackTimer.Dispatcher.BeginInvoke(() => _callbackTimer?.Stop());
             }
 
-            _isConnecting = false;
-            _startTimestamp = null;
+            Discord.Discord? discordToDispose;
+            lock (_syncLock)
+            {
+                ++_connectGeneration;
+                discordToDispose = _discord;
+                _discord = null;
+                _isConnecting = false;
+                _startTimestamp = null;
+            }
+
+            if (discordToDispose != null)
+            {
+                try
+                {
+                    discordToDispose.GetActivityManager().ClearActivity((result) => { });
+                    // Let callbacks run one final time to flush the clear activity call
+                    discordToDispose.RunCallbacks();
+                }
+                catch { }
+
+                try
+                {
+                    discordToDispose.Dispose();
+                }
+                catch { }
+            }
         }
 
-        private void TryConnect()
+        private void TryConnect(long generation)
         {
-            if (!_enabled)
+            lock (_syncLock)
             {
-                _isConnecting = false;
-                return;
+                if (!_enabled || _disposed || generation != _connectGeneration)
+                {
+                    if (generation == _connectGeneration)
+                        _isConnecting = false;
+                    return;
+                }
             }
 
             try
@@ -183,69 +203,115 @@ namespace PaDDY.Services
                     Debug.WriteLine($"[Discord SDK] {level}: {message}");
                 });
 
-                _discord = newDiscord;
-                _isConnecting = false;
+                bool stale = false;
+                lock (_syncLock)
+                {
+                    if (_disposed || !_enabled || generation != _connectGeneration)
+                    {
+                        stale = true;
+                    }
+                    else
+                    {
+                        _discord = newDiscord;
+                        _isConnecting = false;
+                        // Set initial activity
+                        UpdateActivityInternal();
+                    }
+                }
 
-                // Set initial activity
-                UpdateActivityInternal();
+                if (stale)
+                {
+                    try { newDiscord.Dispose(); } catch { }
+                }
             }
             catch (ResultException ex)
             {
                 Debug.WriteLine($"[Discord Service] Failed to initialize: {ex.Result}");
-                _discord = null;
-                _isConnecting = false;
+                lock (_syncLock)
+                {
+                    if (generation == _connectGeneration)
+                    {
+                        _discord = null;
+                        _isConnecting = false;
+                    }
+                }
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[Discord Service] Unexpected error: {ex.Message}");
-                _discord = null;
-                _isConnecting = false;
+                lock (_syncLock)
+                {
+                    if (generation == _connectGeneration)
+                    {
+                        _discord = null;
+                        _isConnecting = false;
+                    }
+                }
             }
         }
 
         private void CallbackTimer_Tick(object? sender, EventArgs e)
         {
-            if (_discord != null)
+            bool shouldReconnect = false;
+            long retryGen = 0;
+
+            lock (_syncLock)
             {
-                try
+                if (_disposed) return;
+
+                if (_discord != null)
                 {
-                    _discord.RunCallbacks();
+                    try
+                    {
+                        _discord.RunCallbacks();
+                    }
+                    catch (ResultException ex)
+                    {
+                        Debug.WriteLine($"[Discord Service] Error during RunCallbacks: {ex.Result}. Reconnecting...");
+                        shouldReconnect = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine($"[Discord Service] RunCallbacks exception: {ex.Message}");
+                        shouldReconnect = true;
+                    }
                 }
-                catch (ResultException ex)
+                else if (!_isConnecting && _enabled)
                 {
-                    Debug.WriteLine($"[Discord Service] Error during RunCallbacks: {ex.Result}. Reconnecting...");
-                    Stop();
-                    Start();
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"[Discord Service] RunCallbacks exception: {ex.Message}");
-                    Stop();
-                    Start();
+                    // Periodically retry connecting every 10 seconds (50 ticks of 200ms)
+                    _retryTicks++;
+                    if (_retryTicks >= 50)
+                    {
+                        _retryTicks = 0;
+                        _isConnecting = true;
+                        retryGen = ++_connectGeneration;
+                    }
                 }
             }
-            else if (!_isConnecting && _enabled)
+
+            if (shouldReconnect)
             {
-                // Periodically retry connecting every 10 seconds (50 ticks of 200ms)
-                _retryTicks++;
-                if (_retryTicks >= 50)
-                {
-                    _retryTicks = 0;
-                    _isConnecting = true;
-                    Task.Run(() => TryConnect());
-                }
+                Stop();
+                Start();
+            }
+            else if (retryGen != 0)
+            {
+                Task.Run(() => TryConnect(retryGen));
             }
         }
 
         public void UpdateActivity(string details, string state, bool showTimestamp = false)
         {
-            _currentDetails = details;
-            _currentState = state;
-            _currentHasTimestamp = showTimestamp;
-
-            if (_discord != null)
+            lock (_syncLock)
             {
-                UpdateActivityInternal();
+                _currentDetails = details;
+                _currentState = state;
+                _currentHasTimestamp = showTimestamp;
+
+                if (_discord != null)
+                {
+                    UpdateActivityInternal();
+                }
             }
         }
 
@@ -291,8 +357,11 @@ namespace PaDDY.Services
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
+            lock (_syncLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+            }
             Stop();
         }
     }

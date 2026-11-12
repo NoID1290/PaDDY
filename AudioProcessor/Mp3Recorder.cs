@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Linq;
 using NAudio.Lame;
@@ -56,7 +57,8 @@ namespace NoIDSoftwork.AudioProcessor
             if (_needsResampling)
             {
                 var inputFmt = new WaveFormat(format.SampleRate, 16, _encodeChannels);
-                _resamplerInput = new BufferedWaveProvider(inputFmt) { DiscardOnBufferOverflow = false };
+                // ReadFully = false so WdlResamplingSampleProvider returns 0 once buffered input is drained instead of looping on silence
+                _resamplerInput = new BufferedWaveProvider(inputFmt) { DiscardOnBufferOverflow = false, ReadFully = false };
                 _resampler = new WdlResamplingSampleProvider(_resamplerInput.ToSampleProvider(), _encodeRate);
             }
 
@@ -160,19 +162,57 @@ namespace NoIDSoftwork.AudioProcessor
 
             if (_needsResampling && _resamplerInput != null && _resampler != null)
             {
-                byte[] pcmBytes = new byte[inputSampleCount * 2];
-                Buffer.BlockCopy(inputSamples, 0, pcmBytes, 0, pcmBytes.Length);
-                _resamplerInput.AddSamples(pcmBytes, 0, pcmBytes.Length);
+                int pcmByteCount = inputSampleCount * 2;
+                byte[] pcmBytes = ArrayPool<byte>.Shared.Rent(pcmByteCount);
+                try
+                {
+                    Buffer.BlockCopy(inputSamples, 0, pcmBytes, 0, pcmByteCount);
+                    _resamplerInput.AddSamples(pcmBytes, 0, pcmByteCount);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(pcmBytes);
+                }
 
-                var floatBuf = new float[_encodeRate * _encodeChannels];
+                DrainResampler();
+            }
+            else
+            {
+                int alignedInput = inputSampleCount - (inputSampleCount % _encodeChannels);
+                if (alignedInput <= 0)
+                    return;
+
+                int byteCount = alignedInput * 2;
+                byte[] outBytes = ArrayPool<byte>.Shared.Rent(byteCount);
+                try
+                {
+                    Buffer.BlockCopy(inputSamples, 0, outBytes, 0, byteCount);
+                    _writer.Write(outBytes, 0, byteCount);
+                    _samplesWritten += alignedInput / _encodeChannels;
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(outBytes);
+                }
+            }
+        }
+
+        private void DrainResampler()
+        {
+            if (_writer == null || _resampler == null) return;
+
+            int floatLen = Math.Max(4096, (_encodeRate / 10) * _encodeChannels);
+            float[] floatBuf = ArrayPool<float>.Shared.Rent(floatLen);
+            byte[] outBytes = ArrayPool<byte>.Shared.Rent(floatLen * 2);
+            try
+            {
                 int read;
-                while ((read = _resampler.Read(floatBuf, 0, floatBuf.Length)) > 0)
+                while ((read = _resampler.Read(floatBuf, 0, floatLen)) > 0)
                 {
                     int alignedRead = read - (read % _encodeChannels);
                     if (alignedRead <= 0)
-                        continue;
+                        break;
 
-                    var outBytes = new byte[alignedRead * 2];
                     for (int i = 0; i < alignedRead; i++)
                     {
                         short s = (short)Math.Clamp((int)(floatBuf[i] * 32767f), short.MinValue, short.MaxValue);
@@ -181,20 +221,14 @@ namespace NoIDSoftwork.AudioProcessor
                         outBytes[o + 1] = (byte)((s >> 8) & 0xFF);
                     }
 
-                    _writer.Write(outBytes, 0, outBytes.Length);
+                    _writer.Write(outBytes, 0, alignedRead * 2);
                     _samplesWritten += alignedRead / _encodeChannels;
                 }
             }
-            else
+            finally
             {
-                int alignedInput = inputSampleCount - (inputSampleCount % _encodeChannels);
-                if (alignedInput <= 0)
-                    return;
-
-                var outBytes = new byte[alignedInput * 2];
-                Buffer.BlockCopy(inputSamples, 0, outBytes, 0, outBytes.Length);
-                _writer.Write(outBytes, 0, outBytes.Length);
-                _samplesWritten += alignedInput / _encodeChannels;
+                ArrayPool<float>.Shared.Return(floatBuf);
+                ArrayPool<byte>.Shared.Return(outBytes);
             }
         }
 
@@ -210,10 +244,16 @@ namespace NoIDSoftwork.AudioProcessor
         {
             if (_writer == null || _writerFormat == null) return TimeSpan.Zero;
 
+            if (_needsResampling && _resampler != null)
+            {
+                DrainResampler();
+            }
+
             var duration = TimeSpan.FromSeconds(_samplesWritten / (double)_writerFormat.SampleRate);
             _writer.Flush();
             _writer.Dispose();
             _writer = null;
+            _resamplerInput?.ClearBuffer();
             _resamplerInput = null;
             _resampler = null;
             _converter = null;

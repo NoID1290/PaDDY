@@ -238,18 +238,20 @@ namespace PaDDY
             _startHiddenInTray = _settings.StartMinimizedInTray &&
                                  (_settings.MinimizeToTray || _settings.CloseToTray);
 
-            var splashReadyEvent = new System.Threading.ManualResetEvent(false);
-            var splashThread = new System.Threading.Thread(() =>
+            using (var splashReadyEvent = new System.Threading.ManualResetEventSlim(false))
             {
-                _splashWindow = new SplashWindow();
-                _splashWindow.Show();
-                splashReadyEvent.Set();
-                System.Windows.Threading.Dispatcher.Run();
-            });
-            splashThread.SetApartmentState(System.Threading.ApartmentState.STA);
-            splashThread.IsBackground = true;
-            splashThread.Start();
-            splashReadyEvent.WaitOne(2000);
+                var splashThread = new System.Threading.Thread(() =>
+                {
+                    _splashWindow = new SplashWindow();
+                    _splashWindow.Show();
+                    try { splashReadyEvent.Set(); } catch (ObjectDisposedException) { }
+                    System.Windows.Threading.Dispatcher.Run();
+                });
+                splashThread.SetApartmentState(System.Threading.ApartmentState.STA);
+                splashThread.IsBackground = true;
+                splashThread.Start();
+                splashReadyEvent.Wait(2000);
+            }
 
             if (_startHiddenInTray)
             {
@@ -298,6 +300,7 @@ namespace PaDDY
             RecordingPadButton.GlobalPlaybackRmsChanged += UpdateOutputMeter;
             RecordingPadButton.GlobalListenPlaybackRmsChanged += UpdatePadMonitorMeter;
             _liveMicModulator.PeakLevelUpdated += OnLiveMicPeakLevelUpdated;
+            _hotkeyService.HotkeyPressed += OnBufferHotkeyPressed;
         }
 
         private void RestoreWindowPlacement()
@@ -582,6 +585,25 @@ namespace PaDDY
             ShowLoadingOverlay("Core starting up");
             await Task.Yield();
 
+            // Apply pending post-update restore before loading settings, store, or pads
+            bool restoredFromPostUpdate = false;
+            if (Services.UpdateService.HasPendingRestore())
+            {
+                ShowLoadingOverlay("Restoring your data...");
+                PrepareRecordingDataRestore();
+                var restoreService = new Services.UpdateService();
+                restoreService.StatusChanged += msg => ShowLoadingOverlay(msg);
+                restoredFromPostUpdate = restoreService.RestorePostUpdateBackup();
+                SqliteConnection.ClearAllPools();
+                _recordingStore = new RecordingStore();
+                Helpers.EffectSettingsManager.InvalidateCache();
+                _settings = AppSettings.Load();
+                _effectSettings = EffectSettingsManager.Load();
+                AudioOutputDeviceResolver.ActiveAudioEngine = _settings.AudioEngine;
+                Helpers.ThemeManager.ApplyTheme(_settings.Theme);
+                UpdateLoadingOverlayTheme();
+            }
+
             // Run device enumeration & VST pre-warming in parallel
             PopulateCaptureSourceModes();
             var audioDevicesTask = PopulateAudioDevicesAsync();
@@ -625,14 +647,7 @@ namespace PaDDY
             Forget(RefreshStorageInfoAsync());
 
             // ── Auto-update / update check ──────────────────────────────────
-            if (Services.UpdateService.HasPendingRestore())
-            {
-                ShowLoadingOverlay("Restoring your data...");
-                var restoreService = new Services.UpdateService();
-                restoreService.StatusChanged += msg => ShowLoadingOverlay(msg);
-                restoreService.RestorePostUpdateBackup();
-            }
-            else if (_settings.AutoInstallUpdates)
+            if (!restoredFromPostUpdate && _settings.AutoInstallUpdates)
             {
                 ShowLoadingOverlay("Checking for updates...");
                 var updateService = new Services.UpdateService(_settings.DownloadBetaUpdates);
@@ -668,6 +683,7 @@ namespace PaDDY
 
                         if (backupOk)
                         {
+                            _forceExit = true;
                             updateService.LaunchInstallerAndExit(installerPath);
                             return;
                         }
@@ -687,7 +703,7 @@ namespace PaDDY
                     }
                 }
             }
-            else
+            else if (!restoredFromPostUpdate)
             {
                 _ = CheckForUpdateAsync();
             }
@@ -707,11 +723,6 @@ namespace PaDDY
             }
 
             InitializeTrayIcon();
-
-            if (_settings.DiscordRichPresenceEnabled)
-            {
-                DiscordService.Instance.Initialize(true, _settings.DiscordClientId);
-            }
 
             _ipcServer = new TcpIpcServer(12900);
             _ipcServer.MessageReceived += IpcServer_MessageReceived;
@@ -765,9 +776,8 @@ namespace PaDDY
                 catch { }
             });
 
-            // Register global hotkey
-            _hotkeyService.Register(this, _settings.BufferHotKeyModifiers, _settings.BufferHotKeyVk);
-            _hotkeyService.HotkeyPressed += OnBufferHotkeyPressed;
+            // Ensure global hotkey matches loaded (or restored) settings
+            _hotkeyService.Reregister(this, _settings.BufferHotKeyModifiers, _settings.BufferHotKeyVk);
 
             // If the app was launched by opening a .PADBACK file, prompt for restore.
             if (App.PendingRestoreFilePath != null)
@@ -852,6 +862,7 @@ namespace PaDDY
         protected override void OnSourceInitialized(EventArgs e)
         {
             base.OnSourceInitialized(e);
+            _hotkeyService.Register(this, _settings.BufferHotKeyModifiers, _settings.BufferHotKeyVk);
         }
 
         // ── System tray ────────────────────────────────────────────────────────
@@ -1100,11 +1111,6 @@ namespace PaDDY
             if (_suppressSelectionEvents) return;
             _settings.PadSortOrder = SortOrderCombo.SelectedIndex;
             _settings.Save();
-            if (_settings.PadSortOrder != SortOrderCombo.SelectedIndex)
-            {
-                _settings.PadSortOrder = SortOrderCombo.SelectedIndex;
-                _settings.Save();
-            }
             SortPadPanel();
         }
 
@@ -1171,8 +1177,28 @@ namespace PaDDY
 
             if (pad.Entry == null) { UpdatePadState(); return; }
 
-            var parent = pad.Parent;
-            if (ReferenceEquals(parent, FavoritesPanel))
+            CommitPadAssignmentToPanel(pad.Parent as System.Windows.Controls.Panel, pad);
+        }
+
+        private RecordingPadButton ResolveMainCachedPad(RecordingPadButton pad)
+        {
+            if (pad.Entry != null &&
+                _padCache.TryGetValue(pad.Entry.RecordingId, out var mainBtn) &&
+                mainBtn != null &&
+                mainBtn.Entry != null)
+            {
+                if (!ReferenceEquals(pad, mainBtn))
+                    (pad.Parent as System.Windows.Controls.Panel)?.Children.Remove(pad);
+                return mainBtn;
+            }
+            return pad;
+        }
+
+        private void CommitPadAssignmentToPanel(System.Windows.Controls.Panel? panel, RecordingPadButton pad)
+        {
+            if (pad.Entry == null) { UpdatePadState(); return; }
+
+            if (ReferenceEquals(panel, FavoritesPanel))
             {
                 string pageId = _activePadPage != null && !_activePadPage.IsFavorites ? _activePadPage.Id : string.Empty;
                 pad.IsFavorite = true;
@@ -1182,7 +1208,7 @@ namespace PaDDY
                 _recordingStore.SetPadPage(pad.Entry.RecordingId, pageId);
                 PersistFavoritesOrder();
             }
-            else if (ReferenceEquals(parent, PadPanel))
+            else if (ReferenceEquals(panel, PadPanel))
             {
                 pad.IsFavorite = false;
                 pad.Entry.IsFavorite = false;
@@ -1252,43 +1278,12 @@ namespace PaDDY
             var pad = GetDraggedPad(e);
             if (pad == null || pad.Entry == null) return;
 
-            // Resolve to the main window's cached pad button instance if it exists
-            if (_padCache.TryGetValue(pad.Entry.RecordingId, out var mainBtn) && mainBtn != null && mainBtn.Entry != null)
-            {
-                if (!ReferenceEquals(pad, mainBtn))
-                {
-                    (pad.Parent as System.Windows.Controls.Panel)?.Children.Remove(pad);
-                }
-                pad = mainBtn;
-            }
+            pad = ResolveMainCachedPad(pad);
 
             int index = ComputeDropIndex(panel, e, pad);
             MovePadOnce(panel, pad, index);
 
-            if (ReferenceEquals(panel, FavoritesPanel))
-            {
-                string pageId = _activePadPage != null && !_activePadPage.IsFavorites ? _activePadPage.Id : string.Empty;
-                pad.IsFavorite = true;
-                pad.Entry.IsFavorite = true;
-                pad.Entry.PadPage = pageId;
-                _recordingStore.SetFavorite(pad.Entry.RecordingId, true);
-                _recordingStore.SetPadPage(pad.Entry.RecordingId, pageId);
-                PersistFavoritesOrder();
-            }
-            else if (ReferenceEquals(panel, PadPanel))
-            {
-                pad.IsFavorite = false;
-                pad.Entry.IsFavorite = false;
-                pad.Entry.PadPage = string.Empty;
-                _recordingStore.SetFavorite(pad.Entry.RecordingId, false);
-                _recordingStore.SetPadPage(pad.Entry.RecordingId, string.Empty);
-                SwitchToCustomSort();
-                PersistRecordingsOrder();
-                EnforceMaxRecords();
-            }
-
-            UpdatePadState();
-            RefreshSecondaryFolderWindows();
+            CommitPadAssignmentToPanel(panel, pad);
         }
 
         private void UpdateDragAdorner(System.Windows.DragEventArgs e)
@@ -1345,15 +1340,8 @@ namespace PaDDY
             var page = _settings.PadPages.FirstOrDefault(p => p.Id == pageId);
             bool toFavoritesPage = page != null && page.IsFavorites;
 
-            // Resolve to the main window's cached pad button instance if it exists
-            if (_padCache.TryGetValue(pad.Entry.RecordingId, out var mainBtn) && mainBtn != null && mainBtn.Entry != null)
-            {
-                if (!ReferenceEquals(pad, mainBtn))
-                {
-                    (pad.Parent as System.Windows.Controls.Panel)?.Children.Remove(pad);
-                }
-                pad = mainBtn;
-            }
+            pad = ResolveMainCachedPad(pad);
+            if (pad.Entry == null) return;
 
             pad.IsFavorite = true;
             pad.Entry.IsFavorite = true;
@@ -1803,8 +1791,16 @@ namespace PaDDY
             if (MonitorToggle.IsChecked != true) return;
             _inputMeterUpdatesEnabled = false;
             _captureService.Stop();
-            StartMonitoringWithCurrentSelection();
-            _inputMeterUpdatesEnabled = true;
+            try
+            {
+                StartMonitoringWithCurrentSelection();
+                _inputMeterUpdatesEnabled = true;
+            }
+            catch (Exception ex)
+            {
+                MonitorToggle.IsChecked = false;
+                SetStatus($"Audio capture error: {ex.Message}", "#FFEF5350");
+            }
         }
 
         private void StartMonitoringWithCurrentSelection()
@@ -2026,7 +2022,6 @@ namespace PaDDY
             _captureService.Stop();
             SetStatus("Idle — press Start to begin", "#FF757575");
             RefreshInputFormatInfo();
-            ForceResetInputMeter();
             StartMeterDecay();
 
             _inputMeterResetTimer ??= new System.Windows.Threading.DispatcherTimer();
@@ -2124,7 +2119,7 @@ namespace PaDDY
         private void BufferDurationSlider_ValueChanged(object sender,
             System.Windows.RoutedPropertyChangedEventArgs<double> e)
         {
-            if (BufferDurationValueLabel == null) return;
+            if (_suppressSelectionEvents || BufferDurationValueLabel == null) return;
             double v = Math.Round(e.NewValue);
             BufferDurationValueLabel.Text = $"{v:0}s";
             _settings.PastBufferDurationMs = (int)(v * 1000);
@@ -2205,7 +2200,7 @@ namespace PaDDY
             win.Closed += (s, args) =>
             {
                 _activeSettingsWindow = null;
-                if (!win.Confirmed) return;
+                if (win.WasDataCleared || !win.Confirmed) return;
 
                 // Apply changes
                 _settings.RecordCodec = win.SelectedCodec;
@@ -2234,8 +2229,12 @@ namespace PaDDY
 
                             try
                             {
-                                using var reader = AudioReaderFactory.Open(pad.Entry.FilePath);
-                                pad.Entry.Duration = reader.TotalTime;
+                                string path = pad.EnsureMaterialized(_recordingStore);
+                                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                                {
+                                    using var reader = AudioReaderFactory.Open(path);
+                                    pad.Entry.Duration = reader.TotalTime;
+                                }
                             }
                             catch { }
 
@@ -2721,8 +2720,26 @@ namespace PaDDY
             {
                 try
                 {
-                    byte[] audioBytes = File.ReadAllBytes(entry.FilePath);
                     string codec = Path.GetExtension(entry.FilePath).TrimStart('.');
+                    double? measuredLufs = null;
+
+                    if (_settings.AutoNormalizeOnCapture && File.Exists(entry.FilePath))
+                    {
+                        try
+                        {
+                            if (string.Equals(codec, "wav", StringComparison.OrdinalIgnoreCase))
+                            {
+                                LoudnessNormalizer.NormalizeWavFile(entry.FilePath, entry.FilePath, _settings.TargetLoudnessLufs);
+                            }
+                            measuredLufs = LoudnessNormalizer.MeasureIntegratedLoudness(entry.FilePath);
+                        }
+                        catch (Exception normEx)
+                        {
+                            System.Diagnostics.Debug.WriteLine($"Auto-normalize on capture skipped: {normEx.Message}");
+                        }
+                    }
+
+                    byte[] audioBytes = File.ReadAllBytes(entry.FilePath);
 
                     string displayName;
                     string id;
@@ -2732,6 +2749,8 @@ namespace PaDDY
                     {
                         displayName = RecordingNameGenerator.BuildDisplayName(_settings, entry.CreatedAt, codec);
                         id = _recordingStore.Add(displayName, codec, entry.Duration, entry.CreatedAt, audioBytes, _settings.NewRecordingsNonDestructive);
+                        if (measuredLufs.HasValue)
+                            _recordingStore.UpdateLufs(id, measuredLufs.Value);
                         materializedPath = _recordingStore.MaterializeToTemp(id, codec);
                     }
 
@@ -2740,12 +2759,15 @@ namespace PaDDY
                     Dispatcher.BeginInvoke(new Action(() =>
                     {
                         entry.RecordingId = id;
+                        entry.Codec = codec;
                         entry.DisplayName = displayName;
                         entry.FilePath = materializedPath;
                         entry.IsNonDestructive = _settings.NewRecordingsNonDestructive;
+                        if (measuredLufs.HasValue)
+                            entry.LufsValue = measuredLufs.Value;
                         AddPadButton(entry, toFavorites: false);
                         Forget(RefreshStorageInfoAsync());
-                        if (_settings.AutoRenameWithSpeech || _settings.CancelRecordingIfNoVoice)
+                        if (_settings.AutoRenameWithSpeech || _settings.CancelRecordingIfNoVoice || _settings.AutoSpeechIndexingEnabled)
                             Forget(AutoRenameFromSpeechAsync(entry));
                     }), System.Windows.Threading.DispatcherPriority.Background);
                 }
@@ -2765,11 +2787,12 @@ namespace PaDDY
             {
                 _speechService ??= new Services.SpeechRecognitionService();
 
-                string text = await Task.Run(() =>
+                string rawText = await Task.Run(() =>
                     _speechService.TranscribeAsync(filePath, _settings.SpeechModel, _settings.SpeechLanguage, _settings.UseCudaForSpeech))
                     .ConfigureAwait(true);
 
-                text = SanitizeSpeechName(text);
+                string cleanedTranscript = Services.SpeechRecognitionService.CleanTranscript(rawText);
+                string text = SanitizeSpeechName(rawText);
                 if (string.IsNullOrWhiteSpace(text))
                 {
                     if (_settings.CancelRecordingIfNoVoice)
@@ -2794,11 +2817,25 @@ namespace PaDDY
                     return;
                 }
 
+                bool entryUpdated = false;
+                if (_settings.AutoSpeechIndexingEnabled && !string.IsNullOrWhiteSpace(cleanedTranscript))
+                {
+                    string tags = Services.SpeechRecognitionService.ExtractTags(cleanedTranscript);
+                    entry.Transcription = cleanedTranscript;
+                    entry.Tags = tags;
+                    _recordingStore.UpdateTranscription(recordingId, cleanedTranscript, tags);
+                    entryUpdated = true;
+                }
+
                 if (_settings.AutoRenameWithSpeech)
                 {
                     _recordingStore.SetDisplayName(recordingId, text);
                     entry.DisplayName = text;
+                    entryUpdated = true;
+                }
 
+                if (entryUpdated)
+                {
                     foreach (var btn in FindPadButtons(recordingId))
                         btn.SetEntry(entry);
 
@@ -4082,14 +4119,33 @@ namespace PaDDY
             }
 
             CloseOwnedSecondaryWindows();
+            RecordingPadButton.StopAllPlayback();
+            _meterDecayTimer?.Stop();
+            _inputMeterResetTimer?.Stop();
+            _outputMeterDecayTimer?.Stop();
+
             Helpers.ZoomManager.ScaleChanged -= OnZoomScaleChanged;
+            RecordingPadButton.GlobalPlaybackRmsChanged -= UpdateOutputMeter;
+            RecordingPadButton.GlobalListenPlaybackRmsChanged -= UpdatePadMonitorMeter;
+            _liveMicModulator.PeakLevelUpdated -= OnLiveMicPeakLevelUpdated;
+            _captureService.RmsLevelChanged -= OnRmsChanged;
+            _captureService.RecordingCompleted -= OnRecordingCompleted;
+            _captureService.RecordingStateChanged -= OnRecordingStateChanged;
+            _captureService.CodecCompatibilityWarning -= OnCodecCompatibilityWarning;
+            _hotkeyService.HotkeyPressed -= OnBufferHotkeyPressed;
+
+            _liveMicModulator.Dispose();
             _trayIcon?.Dispose();
             _speechService?.Dispose();
             _hotkeyService.Dispose();
             _captureService.Dispose();
             _ipcServer?.Dispose();
-            _recordingStore.CleanupAllTempFiles();
+
             _recordingStore.CleanupInternalTempRecordings();
+            if (_settings.PreloadAudioCache)
+                _recordingStore.CleanupOrphanedTempFiles();
+            else
+                _recordingStore.CleanupAllTempFiles();
             _recordingStore.Dispose();
             DiscordService.Instance.Dispose();
         }
@@ -4188,6 +4244,7 @@ namespace PaDDY
                         var entry = new RecordingEntry
                         {
                             DisplayName = result.DisplayName,
+                            Codec = result.Codec,
                             PadColor = result.PadColor,
                             Duration = result.Duration,
                             CreatedAt = DateTime.Now,
@@ -4209,6 +4266,7 @@ namespace PaDDY
                                 if (string.Equals(entry.Codec, "wav", StringComparison.OrdinalIgnoreCase))
                                 {
                                     LoudnessNormalizer.NormalizeWavFile(entry.FilePath, entry.FilePath, _settings.TargetLoudnessLufs);
+                                    _recordingStore.UpdateAudioData(id, File.ReadAllBytes(entry.FilePath));
                                 }
                                 double newLufs = LoudnessNormalizer.MeasureIntegratedLoudness(entry.FilePath);
                                 entry.LufsValue = newLufs;
@@ -4225,18 +4283,25 @@ namespace PaDDY
 
                         if (_settings.AutoSpeechIndexingEnabled && File.Exists(entry.FilePath))
                         {
+                            var speechService = _speechService ??= new Services.SpeechRecognitionService();
+                            string filePath = entry.FilePath;
                             _ = Task.Run(async () =>
                             {
                                 try
                                 {
-                                    using var speech = new SpeechRecognitionService();
-                                    string text = await speech.TranscribeAsync(entry.FilePath, _settings.SpeechModel, _settings.SpeechLanguage, _settings.UseCudaForSpeech);
-                                    if (!string.IsNullOrWhiteSpace(text))
+                                    string rawText = await speechService.TranscribeAsync(filePath, _settings.SpeechModel, _settings.SpeechLanguage, _settings.UseCudaForSpeech);
+                                    string cleaned = SpeechRecognitionService.CleanTranscript(rawText);
+                                    if (!string.IsNullOrWhiteSpace(cleaned))
                                     {
-                                        string tags = SpeechRecognitionService.ExtractTags(text);
-                                        entry.Transcription = text;
-                                        entry.Tags = tags;
-                                        _recordingStore.UpdateTranscription(id, text, tags);
+                                        string tags = SpeechRecognitionService.ExtractTags(cleaned);
+                                        _recordingStore.UpdateTranscription(id, cleaned, tags);
+                                        _ = Dispatcher.BeginInvoke(new Action(() =>
+                                        {
+                                            entry.Transcription = cleaned;
+                                            entry.Tags = tags;
+                                            foreach (var btn in FindPadButtons(id))
+                                                btn.SetEntry(entry);
+                                        }));
                                     }
                                 }
                                 catch { }
@@ -4279,18 +4344,32 @@ namespace PaDDY
         {
             if (LiveMicBtn.IsChecked == true)
             {
-                int liveMicIn = _settings.LiveMicDeviceIndex;
-                int liveMicOut = _settings.LiveMicOutputDeviceIndex - 1;
-                _liveMicModulator.Gain = (float)_settings.LiveMicGain;
-                _liveMicModulator.IsFxEnabled = _settings.LiveMicFxEnabled;
-                _liveMicModulator.Start(liveMicIn, liveMicOut, _settings.SecondaryOutputDeviceIndex, _settings.DualOutputEnabled);
-                LiveMicBtn.Content = "🎙️ Live Mic ON";
-                if (LiveMicMeterContainer != null) LiveMicMeterContainer.Opacity = 1.0;
-                SetStatus("Live Mic Modulator active", "#FF4CAF50");
+                try
+                {
+                    int liveMicIn = _settings.LiveMicDeviceIndex;
+                    int liveMicOut = _settings.LiveMicOutputDeviceIndex - 1;
+                    _liveMicModulator.Gain = (float)_settings.LiveMicGain;
+                    _liveMicModulator.IsFxEnabled = _settings.LiveMicFxEnabled;
+                    _liveMicModulator.Start(liveMicIn, liveMicOut, _settings.SecondaryOutputDeviceIndex, _settings.DualOutputEnabled);
+                    LiveMicBtn.Content = "🎙️ Live Mic ON";
+                    if (LiveMicMeterContainer != null) LiveMicMeterContainer.Opacity = 1.0;
+                    SetStatus("Live Mic Modulator active", "#FF4CAF50");
+                }
+                catch (Exception ex)
+                {
+                    if (_liveMicModulator.IsRunning)
+                        _liveMicModulator.Stop();
+                    LiveMicBtn.IsChecked = false;
+                    LiveMicBtn.Content = "🎙️ Live Mic";
+                    if (LiveMicMeterContainer != null) LiveMicMeterContainer.Opacity = 0.35;
+                    ResetLiveMicMeter();
+                    SetStatus($"Live Mic error: {ex.Message}", "#FFEF5350");
+                }
             }
             else
             {
-                _liveMicModulator.Stop();
+                if (_liveMicModulator.IsRunning)
+                    _liveMicModulator.Stop();
                 LiveMicBtn.Content = "🎙️ Live Mic";
                 if (LiveMicMeterContainer != null) LiveMicMeterContainer.Opacity = 0.35;
                 ResetLiveMicMeter();

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using ManagedBass;
 using NAudio.Wave;
@@ -68,13 +69,20 @@ namespace NoIDSoftwork.AudioProcessor
                 }
                 else
                 {
-                    byte[] temp = new byte[count];
-                    int read = Bass.ChannelGetData(_streamHandle, temp, count);
-                    if (read > 0)
+                    byte[] temp = ArrayPool<byte>.Shared.Rent(count);
+                    try
                     {
-                        Buffer.BlockCopy(temp, 0, buffer, offset, read);
+                        int read = Bass.ChannelGetData(_streamHandle, temp, count);
+                        if (read > 0)
+                        {
+                            Buffer.BlockCopy(temp, 0, buffer, offset, read);
+                        }
+                        return Math.Max(0, read);
                     }
-                    return Math.Max(0, read);
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(temp);
+                    }
                 }
             }
         }

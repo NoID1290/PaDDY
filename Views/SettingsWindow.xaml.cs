@@ -28,6 +28,7 @@ namespace PaDDY
 
         // Whether the user confirmed (OK) vs cancelled/closed
         public bool Confirmed { get; private set; }
+        public bool WasDataCleared { get; private set; }
 
         // Resolved output values
         public string SelectedCodec { get; private set; } = "wav";
@@ -411,7 +412,7 @@ namespace PaDDY
         {
             int i = MeterSkinCombo.SelectedIndex;
             if (i >= 0 && i < ThemeManager.MeterSkins.Count)
-                ThemeManager.ApplyMeterSkin(ThemeManager.MeterSkins[i].Key, _settings.MeterDigitalDots); // live preview
+                ThemeManager.ApplyMeterSkin(ThemeManager.MeterSkins[i].Key, MeterDigitalDotsCheck?.IsChecked == true); // live preview
         }
 
         private void FontVariantCombo_SelectionChanged(object sender,
@@ -424,12 +425,11 @@ namespace PaDDY
 
         private void MeterDigitalDotsCheck_Changed(object sender, RoutedEventArgs e)
         {
-            if (MeterDigitalDotsCheck.IsChecked.HasValue)
+            if (MeterDigitalDotsCheck.IsChecked.HasValue && MeterSkinCombo != null)
             {
-                _settings.MeterDigitalDots = MeterDigitalDotsCheck.IsChecked.Value;
                 int i = MeterSkinCombo.SelectedIndex;
                 if (i >= 0 && i < ThemeManager.MeterSkins.Count)
-                    ThemeManager.ApplyMeterSkin(ThemeManager.MeterSkins[i].Key, _settings.MeterDigitalDots);
+                    ThemeManager.ApplyMeterSkin(ThemeManager.MeterSkins[i].Key, MeterDigitalDotsCheck.IsChecked.Value);
             }
         }
 
@@ -500,7 +500,10 @@ namespace PaDDY
             {
                 var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
                 foreach (var device in devices)
-                    TrimOutputDeviceCombo.Items.Add(device.FriendlyName);
+                {
+                    using (device)
+                        TrimOutputDeviceCombo.Items.Add(device.FriendlyName);
+                }
             }
 
             int selected = Math.Clamp(_settings.TrimEditorOutputDeviceIndex, 0, TrimOutputDeviceCombo.Items.Count - 1);
@@ -525,7 +528,10 @@ namespace PaDDY
             {
                 var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
                 foreach (var device in devices)
-                    LiveMicOutputDeviceCombo.Items.Add(device.FriendlyName);
+                {
+                    using (device)
+                        LiveMicOutputDeviceCombo.Items.Add(device.FriendlyName);
+                }
             }
 
             int selectedLiveMicOutput = Math.Clamp(_settings.LiveMicOutputDeviceIndex, 0, LiveMicOutputDeviceCombo.Items.Count - 1);
@@ -558,7 +564,8 @@ namespace PaDDY
                 if (MainWindow.Instance != null)
                 {
                     MainWindow.Instance.PerformClearAllData();
-                    Confirmed = true;
+                    WasDataCleared = true;
+                    Confirmed = false;
                     Close();
                 }
             }
@@ -593,19 +600,29 @@ namespace PaDDY
             MaxRecordsLabel.Text = val == 0 ? "∞" : val.ToString();
         }
 
+        private static readonly System.Windows.Media.SolidColorBrush HotkeyActiveBrush = CreateFrozenBrush(
+            System.Windows.Media.Color.FromRgb(0x2F, 0x3A, 0x2F));
+        private static readonly System.Windows.Media.SolidColorBrush HotkeyIdleBrush = CreateFrozenBrush(
+            System.Windows.Media.Color.FromRgb(0x2A, 0x2A, 0x2A));
+
+        private static System.Windows.Media.SolidColorBrush CreateFrozenBrush(System.Windows.Media.Color color)
+        {
+            var brush = new System.Windows.Media.SolidColorBrush(color);
+            brush.Freeze();
+            return brush;
+        }
+
         private void HotkeyKeyBox_GotFocus(object sender, RoutedEventArgs e)
         {
             _capturingKey = true;
             HotkeyKeyBox.Text = "Press a key…";
-            HotkeyKeyBox.Background = new System.Windows.Media.SolidColorBrush(
-                System.Windows.Media.Color.FromRgb(0x2F, 0x3A, 0x2F));
+            HotkeyKeyBox.Background = HotkeyActiveBrush;
         }
 
         private void HotkeyKeyBox_LostFocus(object sender, RoutedEventArgs e)
         {
             _capturingKey = false;
-            HotkeyKeyBox.Background = new System.Windows.Media.SolidColorBrush(
-                System.Windows.Media.Color.FromRgb(0x2A, 0x2A, 0x2A));
+            HotkeyKeyBox.Background = HotkeyIdleBrush;
             HotkeyKeyBox.Text = KeyHelper.VkToLabel(_capturedVk);
         }
 
@@ -672,6 +689,7 @@ namespace PaDDY
             int si = MeterSkinCombo.SelectedIndex;
             SelectedMeterSkin = (si >= 0 && si < ThemeManager.MeterSkins.Count)
                 ? ThemeManager.MeterSkins[si].Key : "default";
+            _settings.MeterDigitalDots = MeterDigitalDotsCheck.IsChecked == true;
             SelectedUiScale = Math.Clamp(Math.Round(UiZoomSlider.Value / 100.0, 2), ZoomManager.MinScale, ZoomManager.MaxScale);
             _settings.UiScale = SelectedUiScale;
             ZoomManager.SetScale(SelectedUiScale, saveSettings: true);
@@ -737,8 +755,7 @@ namespace PaDDY
 
         private void AutoNormalizeCheck_Changed(object sender, RoutedEventArgs e)
         {
-            if (AutoNormalizeCheck.IsChecked.HasValue)
-                _settings.AutoNormalizeOnCapture = AutoNormalizeCheck.IsChecked.Value;
+            // Staged in UI and committed on OK
         }
 
         private void TargetLufsSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -783,112 +800,127 @@ namespace PaDDY
             }
         }
 
-        private void InstallStreamDeckBtn_Click(object sender, RoutedEventArgs e)
+        private async void InstallStreamDeckBtn_Click(object sender, RoutedEventArgs e)
         {
             string pluginPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Elgato", "StreamDeck", "Plugins", "com.paddy.sdPlugin");
             if (System.IO.Directory.Exists(pluginPath))
             {
-                UninstallStreamDeckPlugin();
+                await UninstallStreamDeckPluginAsync();
             }
             else
             {
-                InstallStreamDeckPlugin();
+                await InstallStreamDeckPluginAsync();
             }
         }
 
-        private void InstallStreamDeckPlugin()
+        private static string? FindStreamDeckExePath()
         {
-            // Close Stream Deck if running before installing/updating the plugin
-            string streamDeckPath = null;
-            foreach (var process in System.Diagnostics.Process.GetProcessesByName("StreamDeck"))
-            {
-                try
-                {
-                    streamDeckPath = process.MainModule?.FileName;
-                }
-                catch { }
-            }
-
-            if (!string.IsNullOrEmpty(streamDeckPath) && System.IO.File.Exists(streamDeckPath))
-            {
-                try
-                {
-                    string registryPath = null;
-                    using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\StreamDeck.exe"))
-                    {
-                        registryPath = key?.GetValue("")?.ToString();
-                    }
-                    if (string.IsNullOrEmpty(registryPath))
-                    {
-                        using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\StreamDeck.exe"))
-                        {
-                            registryPath = key?.GetValue("")?.ToString();
-                        }
-                    }
-                    if (string.IsNullOrEmpty(registryPath))
-                    {
-                        registryPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Elgato", "StreamDeck", "StreamDeck.exe");
-                    }
-
-                    if (!string.IsNullOrEmpty(registryPath) && System.IO.File.Exists(registryPath))
-                    {
-                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(registryPath) { UseShellExecute = true });
-                    }
-                }
-                catch { }
-            }
-
-            // Give Stream Deck time to fully exit
-            System.Threading.Thread.Sleep(2000);
-
+            const string subKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\StreamDeck.exe";
+            string? registryPath = null;
             try
             {
+                using var lmKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(subKey);
+                registryPath = lmKey?.GetValue("")?.ToString();
+                if (string.IsNullOrEmpty(registryPath))
+                {
+                    using var cuKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(subKey);
+                    registryPath = cuKey?.GetValue("")?.ToString();
+                }
+            }
+            catch { }
+
+            if (string.IsNullOrEmpty(registryPath))
+            {
+                registryPath = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    "Elgato", "StreamDeck", "StreamDeck.exe");
+            }
+
+            return !string.IsNullOrEmpty(registryPath) && System.IO.File.Exists(registryPath)
+                ? registryPath
+                : null;
+        }
+
+        private static (string? ExePath, bool WasRunning) StopStreamDeckProcesses()
+        {
+            string? streamDeckPath = null;
+            bool wasRunning = false;
+            foreach (var process in System.Diagnostics.Process.GetProcessesByName("StreamDeck"))
+            {
+                using (process)
+                {
+                    wasRunning = true;
+                    try
+                    {
+                        if (string.IsNullOrEmpty(streamDeckPath))
+                            streamDeckPath = process.MainModule?.FileName;
+                    }
+                    catch { }
+
+                    try
+                    {
+                        process.Kill();
+                        process.WaitForExit(3000);
+                    }
+                    catch { }
+                }
+            }
+            return (streamDeckPath, wasRunning);
+        }
+
+        private async System.Threading.Tasks.Task InstallStreamDeckPluginAsync()
+        {
+            try
+            {
+                // Close Stream Deck if running before installing/updating the plugin
+                var (_, wasRunning) = StopStreamDeckProcesses();
+                if (wasRunning)
+                {
+                    await System.Threading.Tasks.Task.Delay(1000);
+                    if (_isClosed) return;
+                }
+
                 string pluginPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "com.paddy.streamDeckPlugin");
 
                 // Extract from embedded resources
                 using (var stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("com.paddy.streamDeckPlugin"))
                 {
-                    if (stream != null)
+                    if (stream == null)
                     {
-                        using (var fileStream = System.IO.File.Create(pluginPath))
-                        {
-                            stream.CopyTo(fileStream);
-                        }
-                    }
-                    else
-                    {
-                        System.Windows.MessageBox.Show("Stream Deck Plugin not found in application resources.", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        if (!_isClosed)
+                            System.Windows.MessageBox.Show(this, "Stream Deck Plugin not found in application resources.", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Warning);
                         return;
                     }
+
+                    using var fileStream = System.IO.File.Create(pluginPath);
+                    await stream.CopyToAsync(fileStream);
                 }
 
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(pluginPath) { UseShellExecute = true });
+                if (_isClosed) return;
 
-                // Poll for installation success
+                using (System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(pluginPath) { UseShellExecute = true })) { }
+
+                // Poll for installation success without blocking UI thread
                 string installPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Elgato", "StreamDeck", "Plugins", "com.paddy.sdPlugin");
-                System.Threading.Tasks.Task.Run(async () =>
+                for (int i = 0; i < 30 && !_isClosed; i++)
                 {
-                    for (int i = 0; i < 30; i++)
+                    await System.Threading.Tasks.Task.Delay(1000);
+                    if (_isClosed) return;
+                    if (System.IO.Directory.Exists(installPath))
                     {
-                        await System.Threading.Tasks.Task.Delay(1000);
-                        if (System.IO.Directory.Exists(installPath))
-                        {
-                            await Dispatcher.InvokeAsync(() =>
-                            {
-                                UpdateStreamDeckButtonState();
-                            });
-                            break;
-                        }
+                        UpdateStreamDeckButtonState();
+                        break;
                     }
-                });
+                }
             }
             catch (Exception ex)
             {
-                System.Windows.MessageBox.Show($"Failed to install plugin:\n{ex.Message}", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Error);
+                if (!_isClosed)
+                    System.Windows.MessageBox.Show(this, $"Failed to install plugin:\n{ex.Message}", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
-        private void UninstallStreamDeckPlugin()
+        private async System.Threading.Tasks.Task UninstallStreamDeckPluginAsync()
         {
             string installPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Elgato", "StreamDeck", "Plugins", "com.paddy.sdPlugin");
             try
@@ -898,12 +930,17 @@ namespace PaDDY
                     System.IO.Directory.Delete(installPath, true);
                 }
 
-                System.Windows.MessageBox.Show("Stream Deck Plugin uninstalled successfully.", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Information);
-                UpdateStreamDeckButtonState();
+                if (!_isClosed)
+                {
+                    System.Windows.MessageBox.Show(this, "Stream Deck Plugin uninstalled successfully.", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Information);
+                    UpdateStreamDeckButtonState();
+                }
             }
             catch (System.IO.IOException)
             {
+                if (_isClosed) return;
                 var result = System.Windows.MessageBox.Show(
+                    this,
                     "Failed to uninstall plugin because some files are in use.\n" +
                     "Please close the Elgato Stream Deck software and try again.\n\n" +
                     "Would you like PaDDY to attempt to close the Stream Deck software and retry?",
@@ -915,82 +952,50 @@ namespace PaDDY
                 {
                     try
                     {
-                        string streamDeckPath = null;
-                        foreach (var process in System.Diagnostics.Process.GetProcessesByName("StreamDeck"))
-                        {
-                            try
-                            {
-                                if (string.IsNullOrEmpty(streamDeckPath))
-                                {
-                                    streamDeckPath = process.MainModule?.FileName;
-                                }
-                            }
-                            catch { }
-
-                            try
-                            {
-                                process.Kill();
-                                process.WaitForExit(3000);
-                            }
-                            catch { }
-                        }
-
-                        System.Threading.Thread.Sleep(1000);
+                        var (streamDeckPath, _) = StopStreamDeckProcesses();
+                        await System.Threading.Tasks.Task.Delay(1000);
+                        if (_isClosed) return;
 
                         if (System.IO.Directory.Exists(installPath))
                         {
                             System.IO.Directory.Delete(installPath, true);
                         }
 
-                        if (!string.IsNullOrEmpty(streamDeckPath) && System.IO.File.Exists(streamDeckPath))
-                        {
-                            try
-                            {
-                                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(streamDeckPath) { UseShellExecute = true });
-                            }
-                            catch { }
-                        }
-                        else
-                        {
-                            try
-                            {
-                                string registryPath = null;
-                                using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\StreamDeck.exe"))
-                                {
-                                    registryPath = key?.GetValue("")?.ToString();
-                                }
-                                if (string.IsNullOrEmpty(registryPath))
-                                {
-                                    using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\StreamDeck.exe"))
-                                    {
-                                        registryPath = key?.GetValue("")?.ToString();
-                                    }
-                                }
-                                if (string.IsNullOrEmpty(registryPath))
-                                {
-                                    registryPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Elgato", "StreamDeck", "StreamDeck.exe");
-                                }
+                        string? relaunchPath = (!string.IsNullOrEmpty(streamDeckPath) && System.IO.File.Exists(streamDeckPath))
+                            ? streamDeckPath
+                            : FindStreamDeckExePath();
 
-                                if (System.IO.File.Exists(registryPath))
-                                {
-                                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(registryPath) { UseShellExecute = true });
-                                }
+                        if (!string.IsNullOrEmpty(relaunchPath))
+                        {
+                            try
+                            {
+                                using (System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(relaunchPath) { UseShellExecute = true })) { }
                             }
                             catch { }
                         }
 
-                        System.Windows.MessageBox.Show("Stream Deck Plugin uninstalled successfully.", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Information);
-                        UpdateStreamDeckButtonState();
+                        if (!_isClosed)
+                        {
+                            System.Windows.MessageBox.Show(this, "Stream Deck Plugin uninstalled successfully.", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Information);
+                            UpdateStreamDeckButtonState();
+                        }
                     }
                     catch (Exception ex)
                     {
-                        System.Windows.MessageBox.Show($"Failed to uninstall plugin after closing Stream Deck:\n{ex.Message}", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Error);
+                        if (!_isClosed)
+                            System.Windows.MessageBox.Show(this, $"Failed to uninstall plugin after closing Stream Deck:\n{ex.Message}", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Error);
                     }
                 }
             }
             catch (Exception ex)
             {
-                System.Windows.MessageBox.Show($"Failed to uninstall plugin:\n{ex.Message}", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Error);
+                if (!_isClosed)
+                    System.Windows.MessageBox.Show(this, $"Failed to uninstall plugin:\n{ex.Message}", "PaDDY", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                if (!_isClosed)
+                    UpdateStreamDeckButtonState();
             }
         }
 
@@ -1210,7 +1215,7 @@ namespace PaDDY
                 UseCudaCheck.IsChecked = false;
                 _pendingUseCudaForSpeech = false;
                 CudaStatusText.Text = LocalizationManager.Instance["CudaNotAvailable"];
-                CudaStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
+                CudaStatusText.Foreground = CreateFrozenBrush(
                     System.Windows.Media.Color.FromRgb(0x60, 0x60, 0x90));
                 DownloadCudaBtn.Visibility = Visibility.Collapsed;
                 RemoveCudaBtn.Visibility = Visibility.Collapsed;
@@ -1220,7 +1225,7 @@ namespace PaDDY
                 UseCudaCheck.IsEnabled = true;
                 UseCudaCheck.IsChecked = _pendingUseCudaForSpeech;
                 CudaStatusText.Text = LocalizationManager.Instance["CudaPackInstalled"];
-                CudaStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
+                CudaStatusText.Foreground = CreateFrozenBrush(
                     System.Windows.Media.Color.FromRgb(0x60, 0x90, 0x60));
                 DownloadCudaBtn.Visibility = Visibility.Collapsed;
                 RemoveCudaBtn.Visibility = Visibility.Visible;
@@ -1231,7 +1236,7 @@ namespace PaDDY
                 UseCudaCheck.IsChecked = false;
                 _pendingUseCudaForSpeech = false;
                 CudaStatusText.Text = LocalizationManager.Instance["CudaNotAvailable"];
-                CudaStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
+                CudaStatusText.Foreground = CreateFrozenBrush(
                     System.Windows.Media.Color.FromRgb(0xB0, 0x60, 0x50));
                 DownloadCudaBtn.Visibility = Visibility.Collapsed;
                 RemoveCudaBtn.Visibility = Visibility.Visible;
@@ -1242,7 +1247,7 @@ namespace PaDDY
                 UseCudaCheck.IsChecked = false;
                 _pendingUseCudaForSpeech = false;
                 CudaStatusText.Text = LocalizationManager.Instance["CudaPackNotInstalled"];
-                CudaStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
+                CudaStatusText.Foreground = CreateFrozenBrush(
                     System.Windows.Media.Color.FromRgb(0xB0, 0x90, 0x50));
                 DownloadCudaBtn.Visibility = Visibility.Visible;
                 RemoveCudaBtn.Visibility = Visibility.Collapsed;
@@ -1863,7 +1868,7 @@ namespace PaDDY
 
                 if (isFullyReady)
                 {
-                    VirtualDriverStatusBadge.Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(0x26, 0x4C, 0xAF, 0x50));
+                    VirtualDriverStatusBadge.Background = CreateFrozenBrush(System.Windows.Media.Color.FromArgb(0x26, 0x4C, 0xAF, 0x50));
                     VirtualDriverStatusBadgeText.Foreground = (System.Windows.Media.Brush)FindResource("AccentGreenBrush");
                     VirtualDriverStatusBadgeText.Text = "Installed & Ready";
                     VirtualDriverInstallBtn.Content = "Reinstall Driver";
@@ -1873,7 +1878,7 @@ namespace PaDDY
                 }
                 else if (isPartiallyReady)
                 {
-                    VirtualDriverStatusBadge.Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(0x26, 0xFF, 0xC1, 0x07));
+                    VirtualDriverStatusBadge.Background = CreateFrozenBrush(System.Windows.Media.Color.FromArgb(0x26, 0xFF, 0xC1, 0x07));
                     VirtualDriverStatusBadgeText.Foreground = (System.Windows.Media.Brush)FindResource("AccentAmberBrush");
                     VirtualDriverStatusBadgeText.Text = "Partially Installed";
                     VirtualDriverInstallBtn.Content = "Repair / Reinstall";
@@ -1883,8 +1888,8 @@ namespace PaDDY
                 }
                 else
                 {
-                    VirtualDriverStatusBadge.Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(0x26, 0xFF, 0x70, 0x70));
-                    VirtualDriverStatusBadgeText.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xFF, 0x70, 0x70));
+                    VirtualDriverStatusBadge.Background = CreateFrozenBrush(System.Windows.Media.Color.FromArgb(0x26, 0xFF, 0x70, 0x70));
+                    VirtualDriverStatusBadgeText.Foreground = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(0xFF, 0x70, 0x70));
                     VirtualDriverStatusBadgeText.Text = "Not Installed";
                     VirtualDriverInstallBtn.Content = "Install Driver";
                     VirtualDriverUninstallBtn.IsEnabled = false;
@@ -1921,13 +1926,15 @@ namespace PaDDY
             {
                 var progress = new Progress<string>(status =>
                 {
-                    VirtualDriverInstallBtn.Content = status;
+                    if (!_isClosed)
+                        VirtualDriverInstallBtn.Content = status;
                 });
 
                 var (success, msg) = await VirtualAudioDriverService.InstallDriverAsync(progress);
 
                 // Allow audio endpoint manager a moment to register newly initialized endpoints
                 await Task.Delay(1000);
+                if (_isClosed) return;
 
                 PopulateTrimOutputDevices();
                 PopulateLiveMicDevices();
@@ -1969,17 +1976,21 @@ namespace PaDDY
             }
             catch (Exception ex)
             {
-                System.Windows.MessageBox.Show(
-                    this,
-                    $"Failed to install driver: {ex.Message}",
-                    "Installation Error",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
+                if (!_isClosed)
+                    System.Windows.MessageBox.Show(
+                        this,
+                        $"Failed to install driver: {ex.Message}",
+                        "Installation Error",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Error);
             }
             finally
             {
-                RefreshVirtualDriverStatus();
-                VirtualDriverInstallBtn.IsEnabled = true;
+                if (!_isClosed)
+                {
+                    RefreshVirtualDriverStatus();
+                    VirtualDriverInstallBtn.IsEnabled = true;
+                }
             }
         }
 
@@ -2003,6 +2014,7 @@ namespace PaDDY
             {
                 var (success, msg) = await VirtualAudioDriverService.UninstallDriverAsync();
                 await Task.Delay(1000);
+                if (_isClosed) return;
 
                 PopulateTrimOutputDevices();
                 PopulateLiveMicDevices();
@@ -2022,18 +2034,21 @@ namespace PaDDY
             }
             catch (Exception ex)
             {
-                System.Windows.MessageBox.Show(
-                    this,
-                    $"Failed to uninstall driver: {ex.Message}",
-                    "Uninstall Error",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
+                if (!_isClosed)
+                    System.Windows.MessageBox.Show(
+                        this,
+                        $"Failed to uninstall driver: {ex.Message}",
+                        "Uninstall Error",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Error);
             }
             finally
             {
-                RefreshVirtualDriverStatus();
-                VirtualDriverUninstallBtn.IsEnabled = true;
-                VirtualDriverUninstallBtn.Content = "Uninstall";
+                if (!_isClosed)
+                {
+                    RefreshVirtualDriverStatus();
+                    VirtualDriverUninstallBtn.Content = "Uninstall";
+                }
             }
         }
 

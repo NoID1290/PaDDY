@@ -153,7 +153,7 @@ namespace PaDDY.Controls
         {
             try
             {
-                var palette = Helpers.ThemeManager.GetPalette(AppSettings.Load().Theme);
+                var palette = Helpers.ThemeManager.GetPalette(Helpers.ThemeManager.CurrentTheme);
                 if (palette == null) return;
 
                 System.Windows.Media.Color Parse(string key) =>

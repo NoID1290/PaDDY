@@ -136,12 +136,20 @@ namespace NoIDSoftwork.AudioProcessor
                 for (int i = 1; i < count; i++)
                 {
                     var info = Bass.GetDeviceInfo(i);
-                    if (info.IsDefault && info.IsEnabled)
+                    if (info.IsDefault && info.IsEnabled && !info.IsLoopback)
                     {
                         return i;
                     }
                 }
-                return count > 1 ? 1 : -1;
+                for (int i = 1; i < count; i++)
+                {
+                    var info = Bass.GetDeviceInfo(i);
+                    if (info.IsEnabled && !info.IsLoopback)
+                    {
+                        return i;
+                    }
+                }
+                return -1;
             }
             catch
             {
@@ -234,14 +242,14 @@ namespace NoIDSoftwork.AudioProcessor
                 return -1;
             }
 
-            // Attempt exact or fuzzy match by friendly name if provided
+            // Attempt exact or fuzzy match by friendly name if provided (skipping loopback & disabled endpoints)
+            int count = Bass.DeviceCount;
             if (!string.IsNullOrWhiteSpace(targetFriendlyName))
             {
-                int count = Bass.DeviceCount;
                 for (int i = 1; i < count; i++)
                 {
                     var info = Bass.GetDeviceInfo(i);
-                    if (info.IsEnabled && !string.IsNullOrEmpty(info.Name))
+                    if (info.IsEnabled && !info.IsLoopback && !string.IsNullOrEmpty(info.Name))
                     {
                         if (string.Equals(info.Name, targetFriendlyName, StringComparison.OrdinalIgnoreCase) ||
                             targetFriendlyName.Contains(info.Name, StringComparison.OrdinalIgnoreCase) ||
@@ -253,11 +261,17 @@ namespace NoIDSoftwork.AudioProcessor
                 }
             }
 
-            // Fallback: 0-indexed device maps to 1-indexed in BASS
-            int candidate = deviceIndex + 1;
-            if (candidate < Bass.DeviceCount)
+            // Fallback: map 0-based active output deviceIndex onto enabled non-loopback BASS devices
+            int enabledIdx = 0;
+            for (int i = 1; i < count; i++)
             {
-                return candidate;
+                var info = Bass.GetDeviceInfo(i);
+                if (info.IsEnabled && !info.IsLoopback)
+                {
+                    if (enabledIdx == deviceIndex)
+                        return i;
+                    enabledIdx++;
+                }
             }
 
             return -1;

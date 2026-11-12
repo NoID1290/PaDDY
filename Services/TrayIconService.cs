@@ -30,6 +30,9 @@ namespace PaDDY.Services
         private IntPtr _fontBuffer = IntPtr.Zero;
         private IntPtr _gdiFontHandle = IntPtr.Zero;
         private Font? _menuFont;
+        private readonly Icon? _ownedIcon;
+        private readonly ContextMenuStrip _menu;
+        private readonly System.ComponentModel.PropertyChangedEventHandler _localizationChangedHandler;
 
         /// <summary>Raised when the user asks to show/restore the main window.</summary>
         public event Action? ShowRequested;
@@ -54,14 +57,16 @@ namespace PaDDY.Services
 
         public TrayIconService(string tooltip = "PaDDY")
         {
+            _ownedIcon = LoadAppIcon(out bool ownsIcon);
             _icon = new NotifyIcon
             {
                 Text = tooltip,
-                Icon = LoadAppIcon(),
+                Icon = _ownedIcon,
                 Visible = true  // Set once here; never toggled afterward
             };
+            if (!ownsIcon) _ownedIcon = null;
 
-            var menu = new ContextMenuStrip
+            _menu = new ContextMenuStrip
             {
                 ShowImageMargin = false,
                 ShowCheckMargin = false,
@@ -79,6 +84,7 @@ namespace PaDDY.Services
 
             void RefreshMenuItems()
             {
+                if (_disposed) return;
                 showItem.Text = LocalizationManager.Instance["TrayOpen"];
                 settingsItem.Text = LocalizationManager.Instance["TraySettings"];
                 exitItem.Text = LocalizationManager.Instance["TrayExit"];
@@ -94,18 +100,19 @@ namespace PaDDY.Services
                     : (LocalizationManager.Instance["TrayPadMonitorOff"] ?? "Pad Monitor: Off");
             }
 
-            LocalizationManager.Instance.PropertyChanged += (_, _) => RefreshMenuItems();
-            menu.Opening += (_, _) => RefreshMenuItems();
+            _localizationChangedHandler = (_, _) => RefreshMenuItems();
+            LocalizationManager.Instance.PropertyChanged += _localizationChangedHandler;
+            _menu.Opening += (_, _) => RefreshMenuItems();
 
-            menu.Items.Add(showItem);
-            menu.Items.Add(settingsItem);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(toggleMonitoringItem);
-            menu.Items.Add(togglePadMonitorItem);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(exitItem);
+            _menu.Items.Add(showItem);
+            _menu.Items.Add(settingsItem);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(toggleMonitoringItem);
+            _menu.Items.Add(togglePadMonitorItem);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(exitItem);
 
-            _icon.ContextMenuStrip = menu;
+            _icon.ContextMenuStrip = _menu;
             _icon.DoubleClick += (_, _) => ShowRequested?.Invoke();
 
             UpdateMenuFont();
@@ -209,7 +216,7 @@ namespace PaDDY.Services
             }
         }
 
-        private static Icon LoadAppIcon()
+        private static Icon LoadAppIcon(out bool ownsIcon)
         {
             try
             {
@@ -217,10 +224,15 @@ namespace PaDDY.Services
                 if (!string.IsNullOrEmpty(exe))
                 {
                     Icon? extracted = Icon.ExtractAssociatedIcon(exe);
-                    if (extracted != null) return extracted;
+                    if (extracted != null)
+                    {
+                        ownsIcon = true;
+                        return extracted;
+                    }
                 }
             }
             catch { /* fall through */ }
+            ownsIcon = false;
             return SystemIcons.Application;
         }
 
@@ -228,6 +240,8 @@ namespace PaDDY.Services
         {
             if (_disposed) return;
             _disposed = true;
+
+            LocalizationManager.Instance.PropertyChanged -= _localizationChangedHandler;
 
             if (_menuFont != null)
             {
@@ -254,6 +268,8 @@ namespace PaDDY.Services
             // This runs when the app is actually exiting, not when the window closes.
             _icon.Visible = false;
             _icon.Dispose();
+            _menu.Dispose();
+            _ownedIcon?.Dispose();
         }
     }
 

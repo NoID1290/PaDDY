@@ -12,6 +12,8 @@ namespace PaDDY
     public partial class AboutWindow : Window
     {
         private Helpers.DX11ImageSource? _dx11Image;
+        private bool _dx11Initialized;
+        private bool _isRenderingHooked;
         private double _time;
 
         public AboutWindow()
@@ -42,27 +44,10 @@ namespace PaDDY
                 }
 
                 VersionLabel.Text = displayVersion;
-
-                // Setup DX11 D3DImage Interop test
-                try
+                if (DevVisualizerBorder.Visibility == Visibility.Visible)
                 {
-                    _dx11Image = new Helpers.DX11ImageSource();
-                    _dx11Image.RenderFrame += OnRenderFrame;
-                    VisualizerImage.Source = _dx11Image;
-
-                    VisualizerImage.SizeChanged += (s, e) =>
-                    {
-                        if (e.NewSize.Width > 0 && e.NewSize.Height > 0)
-                        {
-                            _dx11Image.Resize((int)e.NewSize.Width, (int)e.NewSize.Height);
-                        }
-                    };
-
-                    System.Windows.Media.CompositionTarget.Rendering += OnCompositionRendering;
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"Failed to initialize DX11 interop visualizer: {ex}");
+                    EnsureDevVisualizerInitialized();
+                    SetRenderingHook(true);
                 }
             };
 
@@ -70,12 +55,47 @@ namespace PaDDY
 
             Closed += (s, e) =>
             {
-                System.Windows.Media.CompositionTarget.Rendering -= OnCompositionRendering;
+                SetRenderingHook(false);
                 _dx11Image?.Dispose();
+                _dx11Image = null;
                 App.DebugModeChanged -= OnDebugModeChanged;
             };
 
             App.DebugModeChanged += OnDebugModeChanged;
+        }
+
+        private void EnsureDevVisualizerInitialized()
+        {
+            if (_dx11Initialized) return;
+            _dx11Initialized = true;
+            try
+            {
+                _dx11Image = new Helpers.DX11ImageSource();
+                _dx11Image.RenderFrame += OnRenderFrame;
+                VisualizerImage.Source = _dx11Image;
+
+                VisualizerImage.SizeChanged += (s, e) =>
+                {
+                    if (_dx11Image != null && e.NewSize.Width > 0 && e.NewSize.Height > 0)
+                    {
+                        _dx11Image.Resize((int)e.NewSize.Width, (int)e.NewSize.Height);
+                    }
+                };
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Failed to initialize DX11 interop visualizer: {ex}");
+            }
+        }
+
+        private void SetRenderingHook(bool enabled)
+        {
+            if (enabled == _isRenderingHooked) return;
+            _isRenderingHooked = enabled;
+            if (enabled)
+                System.Windows.Media.CompositionTarget.Rendering += OnCompositionRendering;
+            else
+                System.Windows.Media.CompositionTarget.Rendering -= OnCompositionRendering;
         }
 
         private void OnDebugModeChanged()
@@ -102,15 +122,18 @@ namespace PaDDY
             {
                 DevVisualizerBorder.Visibility = Visibility.Collapsed;
                 this.Height = 650;
+                SetRenderingHook(false);
             }
             else
             {
+                EnsureDevVisualizerInitialized();
                 DevVisualizerBorder.Visibility = Visibility.Visible;
                 this.Height = 740;
                 if (VisualizerImage.ActualWidth > 0 && VisualizerImage.ActualHeight > 0)
                 {
                     _dx11Image?.Resize((int)VisualizerImage.ActualWidth, (int)VisualizerImage.ActualHeight);
                 }
+                SetRenderingHook(true);
             }
         }
 

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using NAudio.Wave;
@@ -28,10 +29,14 @@ namespace NoIDSoftwork.AudioProcessor
         }
 
         /// <summary>
-        /// Measure integrated loudness (in LUFS) of an ISampleProvider.
+        /// Measure integrated loudness (in LUFS) of an ISampleProvider in streaming O(1)-memory chunks.
         /// </summary>
         public static double MeasureIntegratedLoudness(ISampleProvider sampleProvider)
+            => MeasureLoudnessAndPeak(sampleProvider, out _);
+
+        private static double MeasureLoudnessAndPeak(ISampleProvider sampleProvider, out float maxPeakLinear)
         {
+            maxPeakLinear = 0f;
             WaveFormat format = sampleProvider.WaveFormat;
             int channels = format.Channels;
             int sampleRate = format.SampleRate;
@@ -39,145 +44,110 @@ namespace NoIDSoftwork.AudioProcessor
             if (channels <= 0 || sampleRate <= 0)
                 return -70.0;
 
-            // K-weighting filters per channel
             KWeightingFilter[] filters = new KWeightingFilter[channels];
             for (int ch = 0; ch < channels; ch++)
             {
                 filters[ch] = new KWeightingFilter(sampleRate);
             }
 
-            // 400ms window size in samples per channel
-            int windowSamples = (int)(sampleRate * 0.400);
-            int stepSamples = (int)(sampleRate * 0.100); // 75% overlap (100ms step)
+            // EBU R128: 400ms window stepped by 100ms (four 100ms chunks per 400ms block)
+            int stepSamples = Math.Max(1, sampleRate / 10);
+            int windowSamples = stepSamples * 4;
 
-            // Read all samples and apply K-weighting
-            List<double[]> kWeightedChannels = new List<double[]>();
-            for (int ch = 0; ch < channels; ch++)
+            var weightedChunkSums = new List<double>();
+            double currentChunkWeightedSum = 0.0;
+            int currentChunkFrames = 0;
+            double totalWeightedSum = 0.0;
+            long totalFramesRead = 0;
+
+            int bufLen = 4096 * channels;
+            float[] readBuffer = ArrayPool<float>.Shared.Rent(bufLen);
+            try
             {
-                kWeightedChannels.Add(new double[8192]);
+                int samplesRead;
+                while ((samplesRead = sampleProvider.Read(readBuffer, 0, bufLen)) > 0)
+                {
+                    int frames = samplesRead / channels;
+                    for (int i = 0; i < frames; i++)
+                    {
+                        double frameWeightedEnergy = 0.0;
+                        int baseIdx = i * channels;
+                        for (int ch = 0; ch < channels; ch++)
+                        {
+                            float rawSample = readBuffer[baseIdx + ch];
+                            float abs = Math.Abs(rawSample);
+                            if (abs > maxPeakLinear) maxPeakLinear = abs;
+
+                            double kSample = filters[ch].Process(rawSample);
+                            frameWeightedEnergy += kSample * kSample;
+                        }
+
+                        currentChunkWeightedSum += frameWeightedEnergy;
+                        totalWeightedSum += frameWeightedEnergy;
+                        currentChunkFrames++;
+                        totalFramesRead++;
+
+                        if (currentChunkFrames == stepSamples)
+                        {
+                            weightedChunkSums.Add(currentChunkWeightedSum);
+                            currentChunkWeightedSum = 0.0;
+                            currentChunkFrames = 0;
+                        }
+                    }
+                }
             }
-
-            int totalFramesRead = 0;
-            float[] readBuffer = new float[4096 * channels];
-            int samplesRead;
-
-            while ((samplesRead = sampleProvider.Read(readBuffer, 0, readBuffer.Length)) > 0)
+            finally
             {
-                int frames = samplesRead / channels;
-                for (int ch = 0; ch < channels; ch++)
-                {
-                    if (totalFramesRead + frames > kWeightedChannels[ch].Length)
-                    {
-                        double[] chArr = kWeightedChannels[ch];
-                        Array.Resize(ref chArr, Math.Max(chArr.Length * 2, totalFramesRead + frames));
-                        kWeightedChannels[ch] = chArr;
-                    }
-                }
-
-                for (int i = 0; i < frames; i++)
-                {
-                    for (int ch = 0; ch < channels; ch++)
-                    {
-                        float rawSample = readBuffer[i * channels + ch];
-                        kWeightedChannels[ch][totalFramesRead + i] = filters[ch].Process(rawSample);
-                    }
-                }
-                totalFramesRead += frames;
+                ArrayPool<float>.Shared.Return(readBuffer);
             }
 
             if (totalFramesRead < windowSamples)
             {
-                // Signal too short for full window analysis, measure RMS
-                double sumSq = 0;
-                for (int i = 0; i < totalFramesRead; i++)
-                {
-                    for (int ch = 0; ch < channels; ch++)
-                    {
-                        double s = kWeightedChannels[ch][i];
-                        sumSq += s * s;
-                    }
-                }
-                if (totalFramesRead == 0 || sumSq <= 1e-12) return -70.0;
-                double meanSq = sumSq / (totalFramesRead * channels);
-                return -0.691 + 10.0 * Math.Log10(meanSq);
+                if (totalFramesRead == 0 || totalWeightedSum <= 1e-12) return -70.0;
+                double meanSq = totalWeightedSum / (totalFramesRead * (double)channels);
+                return Math.Round(-0.691 + 10.0 * Math.Log10(Math.Max(1e-12, meanSq)), 2);
             }
 
-            // Calculate mean square per 400ms block
-            int numBlocks = (totalFramesRead - windowSamples) / stepSamples + 1;
-            double[][] blockEnergy = new double[channels][];
-            for (int ch = 0; ch < channels; ch++)
-            {
-                blockEnergy[ch] = new double[numBlocks];
-            }
+            // Sliding 400ms (4-chunk) mean square energies in single O(numChunks) pass
+            int numBlocks = weightedChunkSums.Count - 3;
+            double[] blockWeightedEnergies = new double[numBlocks];
+            double absSum = 0.0;
+            int validAbsCount = 0;
 
+            double rolling4 = weightedChunkSums[0] + weightedChunkSums[1] + weightedChunkSums[2] + weightedChunkSums[3];
             for (int b = 0; b < numBlocks; b++)
             {
-                int start = b * stepSamples;
-                for (int ch = 0; ch < channels; ch++)
+                if (b > 0)
                 {
-                    double sumSq = 0;
-                    double[] chData = kWeightedChannels[ch];
-                    for (int i = 0; i < windowSamples; i++)
-                    {
-                        double s = chData[start + i];
-                        sumSq += s * s;
-                    }
-                    blockEnergy[ch][b] = sumSq / windowSamples;
+                    rolling4 += weightedChunkSums[b + 3] - weightedChunkSums[b - 1];
                 }
-            }
 
-            // Channel weighting coefficients (L, R, C = 1.0, Ls, Rs = 1.41)
-            double[] channelWeights = new double[channels];
-            for (int ch = 0; ch < channels; ch++)
-            {
-                channelWeights[ch] = 1.0;
-            }
+                double blockEnergy = rolling4 / windowSamples;
+                blockWeightedEnergies[b] = blockEnergy;
 
-            // Absolute threshold gating at -70 LUFS
-            List<int> validBlocksAbs = new List<int>();
-            for (int b = 0; b < numBlocks; b++)
-            {
-                double weightedSum = 0;
-                for (int ch = 0; ch < channels; ch++)
-                {
-                    weightedSum += channelWeights[ch] * blockEnergy[ch][b];
-                }
-                double lufs = -0.691 + 10.0 * Math.Log10(Math.Max(1e-12, weightedSum));
+                double lufs = -0.691 + 10.0 * Math.Log10(Math.Max(1e-12, blockEnergy));
                 if (lufs >= -70.0)
                 {
-                    validBlocksAbs.Add(b);
+                    absSum += blockEnergy;
+                    validAbsCount++;
                 }
             }
 
-            if (validBlocksAbs.Count == 0)
+            if (validAbsCount == 0)
                 return -70.0;
 
-            // Calculate relative threshold
-            double sumWeightedEnergyAbs = 0;
-            foreach (int b in validBlocksAbs)
-            {
-                for (int ch = 0; ch < channels; ch++)
-                {
-                    sumWeightedEnergyAbs += channelWeights[ch] * blockEnergy[ch][b];
-                }
-            }
-            double zAvgAbs = sumWeightedEnergyAbs / validBlocksAbs.Count;
-            double relativeThreshold = -0.691 + 10.0 * Math.Log10(Math.Max(1e-12, zAvgAbs)) - 10.0; // -10 LU below absolute gated average
+            double zAvgAbs = absSum / validAbsCount;
+            double relativeThreshold = -0.691 + 10.0 * Math.Log10(Math.Max(1e-12, zAvgAbs)) - 10.0;
 
-            // Relative threshold gating
-            double sumFinalEnergy = 0;
+            double sumFinalEnergy = 0.0;
             int validBlocksRel = 0;
             for (int b = 0; b < numBlocks; b++)
             {
-                double weightedSum = 0;
-                for (int ch = 0; ch < channels; ch++)
-                {
-                    weightedSum += channelWeights[ch] * blockEnergy[ch][b];
-                }
-                double lufs = -0.691 + 10.0 * Math.Log10(Math.Max(1e-12, weightedSum));
+                double e = blockWeightedEnergies[b];
+                double lufs = -0.691 + 10.0 * Math.Log10(Math.Max(1e-12, e));
                 if (lufs >= relativeThreshold)
                 {
-                    sumFinalEnergy += weightedSum;
+                    sumFinalEnergy += e;
                     validBlocksRel++;
                 }
             }
@@ -203,10 +173,29 @@ namespace NoIDSoftwork.AudioProcessor
             if (ext != ".wav")
                 return false;
 
-            double measuredLufs = MeasureIntegratedLoudness(sourceWavPath);
-            if (measuredLufs <= -69.0)
+            // Pass 1: measure LUFS + peak in a single streaming read pass
+            double measuredLufs;
+            float maxPeakLinear;
+            try
             {
-                // Signal is practically silent or empty, copy without modification if output differs
+                using var reader = new AudioFileReader(sourceWavPath);
+                measuredLufs = MeasureLoudnessAndPeak(reader, out maxPeakLinear);
+            }
+            catch
+            {
+                try
+                {
+                    using var reader = new WaveFileReader(sourceWavPath);
+                    measuredLufs = MeasureLoudnessAndPeak(reader.ToSampleProvider(), out maxPeakLinear);
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            if (measuredLufs <= -69.0 || maxPeakLinear <= 1e-6f)
+            {
                 if (!string.Equals(sourceWavPath, outputWavPath, StringComparison.OrdinalIgnoreCase))
                 {
                     File.Copy(sourceWavPath, outputWavPath, true);
@@ -217,76 +206,73 @@ namespace NoIDSoftwork.AudioProcessor
             double requiredGainDb = targetLufs - measuredLufs;
             float gainLinear = (float)Math.Pow(10.0, requiredGainDb / 20.0);
 
-            // Read samples and check max peak after gain
-            WaveFormat format;
-            float[] samples;
-            int read;
+            float maxAllowedPeakLinear = (float)Math.Pow(10.0, maxPeakDb / 20.0);
+            if (maxPeakLinear * gainLinear > maxAllowedPeakLinear)
+            {
+                gainLinear = maxAllowedPeakLinear / maxPeakLinear;
+            }
 
+            // Pass 2: stream gain application directly to temp WAV then move atomically
+            string tempFile = Path.Combine(Path.GetDirectoryName(outputWavPath) ?? Path.GetTempPath(), $"norm_{Guid.NewGuid():N}.wav");
             try
             {
-                using (var reader = new AudioFileReader(sourceWavPath))
-                {
-                    format = reader.WaveFormat;
-                    int sampleCount = (int)(reader.Length / (format.BitsPerSample / 8));
-                    samples = new float[sampleCount];
-                    read = reader.Read(samples, 0, sampleCount);
-                }
+                StreamGainToTempFile(sourceWavPath, tempFile, gainLinear);
+                File.Move(tempFile, outputWavPath, overwrite: true);
+                return true;
             }
             catch
             {
+                try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+                return false;
+            }
+        }
+
+        private static void StreamGainToTempFile(string sourceWavPath, string tempFile, float gainLinear)
+        {
+            WaveStream? waveStream = null;
+            try
+            {
+                ISampleProvider provider;
+                WaveFormat outFormat;
                 try
                 {
-                    using (var reader = new WaveFileReader(sourceWavPath))
-                    {
-                        var sampleProv = reader.ToSampleProvider();
-                        format = reader.WaveFormat;
-                        int sampleCount = (int)(reader.Length / (format.BitsPerSample / 8));
-                        samples = new float[sampleCount];
-                        read = sampleProv.Read(samples, 0, sampleCount);
-                    }
+                    var afr = new AudioFileReader(sourceWavPath);
+                    waveStream = afr;
+                    provider = afr;
+                    outFormat = afr.WaveFormat;
                 }
                 catch
                 {
-                    return false;
+                    var wfr = new WaveFileReader(sourceWavPath);
+                    waveStream = wfr;
+                    provider = wfr.ToSampleProvider();
+                    outFormat = wfr.WaveFormat;
+                }
+
+                int chunkLen = 4096 * Math.Max(1, outFormat.Channels);
+                float[] chunk = ArrayPool<float>.Shared.Rent(chunkLen);
+                try
+                {
+                    using var writer = new WaveFileWriter(tempFile, outFormat);
+                    int read;
+                    while ((read = provider.Read(chunk, 0, chunkLen)) > 0)
+                    {
+                        for (int i = 0; i < read; i++)
+                        {
+                            chunk[i] = Math.Clamp(chunk[i] * gainLinear, -1.0f, 1.0f);
+                        }
+                        writer.WriteSamples(chunk, 0, read);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(chunk);
                 }
             }
-
-            float maxPeakLinear = 0f;
-            for (int i = 0; i < read; i++)
+            finally
             {
-                float abs = Math.Abs(samples[i]);
-                if (abs > maxPeakLinear) maxPeakLinear = abs;
+                waveStream?.Dispose();
             }
-
-            float peakAfterGain = maxPeakLinear * gainLinear;
-            float maxAllowedPeakLinear = (float)Math.Pow(10.0, maxPeakDb / 20.0);
-
-            if (peakAfterGain > maxAllowedPeakLinear)
-            {
-                // Scale gain down to fit within max peak ceiling to prevent clipping
-                gainLinear = maxAllowedPeakLinear / Math.Max(1e-6f, maxPeakLinear);
-            }
-
-            // Apply gain to samples
-            for (int i = 0; i < read; i++)
-            {
-                samples[i] = Math.Clamp(samples[i] * gainLinear, -1.0f, 1.0f);
-            }
-
-            // Write output file using WaveFileWriter
-            string tempFile = Path.Combine(Path.GetDirectoryName(outputWavPath) ?? Path.GetTempPath(), $"norm_{Guid.NewGuid():N}.wav");
-            using (WaveFileWriter writer = new WaveFileWriter(tempFile, format))
-            {
-                writer.WriteSamples(samples, 0, read);
-            }
-
-            if (File.Exists(outputWavPath))
-            {
-                File.Delete(outputWavPath);
-            }
-            File.Move(tempFile, outputWavPath);
-
-            return true;
         }
 
         // ── K-Weighting Filter Implementation ───────────────────────────────────────

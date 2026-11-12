@@ -3,8 +3,31 @@
 <head>
     <meta charset="utf-8" />
     <title>PaDDY Play Pad Settings</title>
-    <link rel="stylesheet" href="sdpi.css">
-    <script src="sdtools.common.js"></script>
+    <style>
+        body {
+            background: #2D2D2D;
+            color: #D8D8D8;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            font-size: 12px;
+            margin: 0;
+            padding: 8px 12px;
+        }
+        .sdpi-wrapper { display: flex; flex-direction: column; gap: 8px; }
+        .sdpi-item { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+        .sdpi-item-label { width: 92px; flex-shrink: 0; color: #A6A6A6; text-align: right; }
+        .sdpi-item-value {
+            flex: 1;
+            min-width: 0;
+            height: 26px;
+            background: #3D3D3D;
+            color: #EBEBEB;
+            border: 1px solid #4A4A4A;
+            border-radius: 3px;
+            padding: 0 8px;
+        }
+        button.sdpi-item-value { cursor: pointer; }
+        button.sdpi-item-value:hover { background: #4A4A4A; }
+    </style>
 </head>
 <body>
     <div class="sdpi-wrapper">

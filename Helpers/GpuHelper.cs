@@ -15,7 +15,8 @@ namespace PaDDY.Helpers
     [SupportedOSPlatform("windows")]
     internal static class GpuHelper
     {
-        private static readonly object _lock = new object();
+        private static readonly object _nvidiaLock = new object();
+        private static readonly object _cudaLock = new object();
         private static bool? _isNvidiaAvailable;
         private static bool? _isCudaRuntimeAvailable;
 
@@ -33,10 +34,9 @@ namespace PaDDY.Helpers
                 bool? cached = _isNvidiaAvailable;
                 if (cached.HasValue) return cached.Value;
 
-                bool detected = DetectNvidiaGpu();
-                lock (_lock)
+                lock (_nvidiaLock)
                 {
-                    _isNvidiaAvailable ??= detected;
+                    _isNvidiaAvailable ??= DetectNvidiaGpu();
                     return _isNvidiaAvailable.Value;
                 }
             }
@@ -53,10 +53,9 @@ namespace PaDDY.Helpers
                 bool? cached = _isCudaRuntimeAvailable;
                 if (cached.HasValue) return cached.Value;
 
-                bool detected = DetectCudaRuntime();
-                lock (_lock)
+                lock (_cudaLock)
                 {
-                    _isCudaRuntimeAvailable ??= detected;
+                    _isCudaRuntimeAvailable ??= DetectCudaRuntime();
                     return _isCudaRuntimeAvailable.Value;
                 }
             }
@@ -68,7 +67,7 @@ namespace PaDDY.Helpers
 
         public static void InvalidateCudaCache()
         {
-            lock (_lock)
+            lock (_cudaLock)
             {
                 _isCudaRuntimeAvailable = null;
             }
@@ -126,14 +125,18 @@ namespace PaDDY.Helpers
             {
                 using var searcher = new ManagementObjectSearcher(
                     "SELECT Name FROM Win32_VideoController");
+                using var results = searcher.Get();
 
-                foreach (ManagementObject obj in searcher.Get())
+                foreach (ManagementBaseObject obj in results)
                 {
-                    string? name = obj["Name"]?.ToString();
-                    if (!string.IsNullOrEmpty(name) &&
-                        name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase))
+                    using (obj)
                     {
-                        return true;
+                        string? name = obj["Name"]?.ToString();
+                        if (!string.IsNullOrEmpty(name) &&
+                            name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
                     }
                 }
             }

@@ -291,7 +291,20 @@ namespace PaDDY.Views
             Content = outerBorder;
 
             // Make window draggable via header
-            headerGrid.MouseLeftButtonDown += (s, e) => DragMove();
+            headerGrid.MouseLeftButtonDown += (s, e) =>
+            {
+                if (e.ButtonState == System.Windows.Input.MouseButtonState.Pressed)
+                    DragMove();
+            };
+        }
+
+        private static readonly SolidColorBrush SwatchBorderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromArgb(0x40, 255, 255, 255));
+
+        private static SolidColorBrush CreateFrozenBrush(System.Windows.Media.Color color)
+        {
+            var brush = new SolidColorBrush(color);
+            brush.Freeze();
+            return brush;
         }
 
         private TextBlock PadNameTitle = null!;
@@ -332,8 +345,8 @@ namespace PaDDY.Views
                 else
                 {
                     var color = opt.Color;
-                    swatchBorder.Background = new SolidColorBrush(color);
-                    swatchBorder.BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(0x40, 255, 255, 255));
+                    swatchBorder.Background = CreateFrozenBrush(color);
+                    swatchBorder.BorderBrush = SwatchBorderBrush;
                 }
 
                 string hex = opt.HexColor;
@@ -361,7 +374,7 @@ namespace PaDDY.Views
                     {
                         var opt = b.DataContext as PadColorOption;
                         if (opt != null && !string.IsNullOrEmpty(opt.HexColor))
-                            b.BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(0x40, 255, 255, 255));
+                            b.BorderBrush = SwatchBorderBrush;
                         else
                             b.BorderBrush = (System.Windows.Media.Brush)FindResource("CardBorderBrush");
                     }

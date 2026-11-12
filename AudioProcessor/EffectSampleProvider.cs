@@ -11,7 +11,7 @@ namespace NoIDSoftwork.AudioProcessor;
 public sealed class EffectSampleProvider : ISampleProvider
 {
     private readonly ISampleProvider _source;
-    private IEffectChain _chain;
+    private volatile IEffectChain _chain;
 
     public EffectSampleProvider(ISampleProvider source, IEffectChain chain)
     {

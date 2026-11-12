@@ -45,15 +45,19 @@ namespace PaDDY.Views
             WCA_ACCENT_POLICY = 19
         }
 
+        private readonly string _initialTheme;
+
         public SplashWindow()
         {
             InitializeComponent();
+            _initialTheme = "dark";
             
             // Retrieve palette and apply theme colors to the loading overlay
             try
             {
                 var settings = AppSettings.Load();
-                var palette = ThemeManager.GetPalette(settings.Theme);
+                _initialTheme = settings.Theme;
+                var palette = ThemeManager.GetPalette(_initialTheme);
                 if (palette != null)
                 {
                     var accent = (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(palette["AccentGreenBrush"]);
@@ -83,8 +87,7 @@ namespace PaDDY.Views
                 var windowHelper = new WindowInteropHelper(this);
                 IntPtr hwnd = windowHelper.Handle;
 
-                var settings = AppSettings.Load();
-                var palette = ThemeManager.GetPalette(settings.Theme);
+                var palette = ThemeManager.GetPalette(_initialTheme);
 
                 // Default tint color (semi-transparent dark)
                 int tintColor = 0x600D0D14; // Default AARRGGBB color format for dark theme: #600D0D14 (ABGR: 0x60140D0D)
@@ -92,7 +95,7 @@ namespace PaDDY.Views
                 {
                     var color = (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(winBgHex);
                     byte alpha = color.A < 255 ? color.A : (byte)0x60; // respect custom translucent theme alpha
-                    if (settings.Theme == "light" || settings.Theme == "sepia")
+                    if (_initialTheme == "light" || _initialTheme == "sepia")
                     {
                         alpha = 0x90; // slightly higher opacity for light themes so text remains readable
                     }
@@ -109,18 +112,23 @@ namespace PaDDY.Views
 
                 int accentStructSize = Marshal.SizeOf(accent);
                 IntPtr accentPtr = Marshal.AllocHGlobal(accentStructSize);
-                Marshal.StructureToPtr(accent, accentPtr, false);
-
-                var data = new WindowCompositionAttributeData
+                try
                 {
-                    Attribute = WindowCompositionAttribute.WCA_ACCENT_POLICY,
-                    SizeOfData = accentStructSize,
-                    Data = accentPtr
-                };
+                    Marshal.StructureToPtr(accent, accentPtr, false);
 
-                SetWindowCompositionAttribute(hwnd, ref data);
+                    var data = new WindowCompositionAttributeData
+                    {
+                        Attribute = WindowCompositionAttribute.WCA_ACCENT_POLICY,
+                        SizeOfData = accentStructSize,
+                        Data = accentPtr
+                    };
 
-                Marshal.FreeHGlobal(accentPtr);
+                    SetWindowCompositionAttribute(hwnd, ref data);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(accentPtr);
+                }
             }
             catch
             {

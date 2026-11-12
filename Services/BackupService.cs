@@ -44,6 +44,7 @@ namespace PaDDY.Services
 
         private bool InitBackup()
         {
+            LastError = null;
             try
             {
                 bool hasAnyFile = false;
@@ -83,6 +84,7 @@ namespace PaDDY.Services
             }
             catch (Exception ex)
             {
+                LastError = ex.Message;
                 Console.WriteLine($"Error initializing backup: {ex.Message}");
                 return false;
             }
@@ -152,7 +154,7 @@ namespace PaDDY.Services
         {
             if (!File.Exists(path)) return;
 
-            for (int attempt = 0; attempt < 10; attempt++)
+            for (int attempt = 0; attempt < 3; attempt++)
             {
                 try
                 {
@@ -163,9 +165,7 @@ namespace PaDDY.Services
                 catch (Exception)
                 {
                     SqliteConnection.ClearAllPools();
-                    GC.Collect();
-                    GC.WaitForPendingFinalizers();
-                    System.Threading.Thread.Sleep(150);
+                    System.Threading.Thread.Sleep(50);
                 }
             }
 
@@ -189,7 +189,7 @@ namespace PaDDY.Services
 
         private static void ForceCopyFile(string source, string destination)
         {
-            for (int attempt = 0; attempt < 10; attempt++)
+            for (int attempt = 0; attempt < 3; attempt++)
             {
                 try
                 {
@@ -200,9 +200,7 @@ namespace PaDDY.Services
                 catch (Exception)
                 {
                     SqliteConnection.ClearAllPools();
-                    GC.Collect();
-                    GC.WaitForPendingFinalizers();
-                    System.Threading.Thread.Sleep(150);
+                    System.Threading.Thread.Sleep(50);
                 }
             }
 
@@ -250,6 +248,7 @@ namespace PaDDY.Services
         /// </summary>
         public bool CreateBackup(string backupFilePath)
         {
+            LastError = null;
             try
             {
                 if (!InitBackup())
@@ -324,6 +323,7 @@ namespace PaDDY.Services
             }
             catch (Exception ex)
             {
+                LastError = ex.Message;
                 Console.WriteLine($"Backup failed: {ex.Message}");
                 return false;
             }

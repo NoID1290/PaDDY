@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using Microsoft.Data.Sqlite;
 using PaDDY.Helpers;
@@ -122,156 +123,45 @@ namespace PaDDY.Services
                     """;
                 cmd.ExecuteNonQuery();
 
-                EnsurePadPageColumn();
-                EnsureSortOrderColumn();
-                EnsureNonDestructiveColumns();
-                EnsurePadColorColumn();
-                EnsureLufsAndSpeechColumns();
+                EnsureRecordingColumns();
             }
         }
 
-        /// <summary>Adds the pad_page column to older databases that predate pad pages.</summary>
-        private void EnsurePadPageColumn()
+        private HashSet<string> GetRecordingColumnsLocked()
         {
-            bool exists = false;
-            using (var info = _db.CreateCommand())
+            var cols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using var info = _db.CreateCommand();
+            info.CommandText = "PRAGMA table_info(recordings)";
+            using var reader = info.ExecuteReader();
+            while (reader.Read())
             {
-                info.CommandText = "PRAGMA table_info(recordings)";
-                using var reader = info.ExecuteReader();
-                while (reader.Read())
-                {
-                    if (string.Equals(reader.GetString(1), "pad_page", StringComparison.OrdinalIgnoreCase))
-                    {
-                        exists = true;
-                        break;
-                    }
-                }
+                cols.Add(reader.GetString(1));
             }
-
-            if (exists) return;
-
-            using var alter = _db.CreateCommand();
-            alter.CommandText = "ALTER TABLE recordings ADD COLUMN pad_page TEXT NOT NULL DEFAULT ''";
-            alter.ExecuteNonQuery();
+            return cols;
         }
 
-        /// <summary>Adds the sort_order column to databases that predate manual ordering.</summary>
-        private void EnsureSortOrderColumn()
+        private void EnsureRecordingColumns()
         {
-            bool exists = false;
-            using (var info = _db.CreateCommand())
+            var cols = GetRecordingColumnsLocked();
+            var migrations = new (string Column, string AlterSql)[]
             {
-                info.CommandText = "PRAGMA table_info(recordings)";
-                using var reader = info.ExecuteReader();
-                while (reader.Read())
-                {
-                    if (string.Equals(reader.GetString(1), "sort_order", StringComparison.OrdinalIgnoreCase))
-                    {
-                        exists = true;
-                        break;
-                    }
-                }
-            }
+                ("pad_page", "ALTER TABLE recordings ADD COLUMN pad_page TEXT NOT NULL DEFAULT ''"),
+                ("sort_order", "ALTER TABLE recordings ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"),
+                ("is_non_destructive", "ALTER TABLE recordings ADD COLUMN is_non_destructive INTEGER NOT NULL DEFAULT 0"),
+                ("trim_start_ms", "ALTER TABLE recordings ADD COLUMN trim_start_ms INTEGER NOT NULL DEFAULT 0"),
+                ("trim_end_ms", "ALTER TABLE recordings ADD COLUMN trim_end_ms INTEGER NOT NULL DEFAULT 0"),
+                ("gain_db", "ALTER TABLE recordings ADD COLUMN gain_db REAL NOT NULL DEFAULT 0.0"),
+                ("pad_color", "ALTER TABLE recordings ADD COLUMN pad_color TEXT NOT NULL DEFAULT ''"),
+                ("lufs_value", "ALTER TABLE recordings ADD COLUMN lufs_value REAL NULL"),
+                ("transcription", "ALTER TABLE recordings ADD COLUMN transcription TEXT NOT NULL DEFAULT ''"),
+                ("tags", "ALTER TABLE recordings ADD COLUMN tags TEXT NOT NULL DEFAULT ''"),
+            };
 
-            if (exists) return;
-
-            using var alter = _db.CreateCommand();
-            alter.CommandText = "ALTER TABLE recordings ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0";
-            alter.ExecuteNonQuery();
-        }
-
-        private void EnsureNonDestructiveColumns()
-        {
-            var cols = new List<string>();
-            using (var info = _db.CreateCommand())
+            foreach (var (col, alterSql) in migrations)
             {
-                info.CommandText = "PRAGMA table_info(recordings)";
-                using var reader = info.ExecuteReader();
-                while (reader.Read())
-                {
-                    cols.Add(reader.GetString(1).ToLowerInvariant());
-                }
-            }
-
-            if (!cols.Contains("is_non_destructive"))
-            {
+                if (cols.Contains(col)) continue;
                 using var alter = _db.CreateCommand();
-                alter.CommandText = "ALTER TABLE recordings ADD COLUMN is_non_destructive INTEGER NOT NULL DEFAULT 0";
-                alter.ExecuteNonQuery();
-            }
-            if (!cols.Contains("trim_start_ms"))
-            {
-                using var alter = _db.CreateCommand();
-                alter.CommandText = "ALTER TABLE recordings ADD COLUMN trim_start_ms INTEGER NOT NULL DEFAULT 0";
-                alter.ExecuteNonQuery();
-            }
-            if (!cols.Contains("trim_end_ms"))
-            {
-                using var alter = _db.CreateCommand();
-                alter.CommandText = "ALTER TABLE recordings ADD COLUMN trim_end_ms INTEGER NOT NULL DEFAULT 0";
-                alter.ExecuteNonQuery();
-            }
-            if (!cols.Contains("gain_db"))
-            {
-                using var alter = _db.CreateCommand();
-                alter.CommandText = "ALTER TABLE recordings ADD COLUMN gain_db REAL NOT NULL DEFAULT 0.0";
-                alter.ExecuteNonQuery();
-            }
-        }
-
-        private void EnsurePadColorColumn()
-        {
-            bool exists = false;
-            using (var info = _db.CreateCommand())
-            {
-                info.CommandText = "PRAGMA table_info(recordings)";
-                using var reader = info.ExecuteReader();
-                while (reader.Read())
-                {
-                    if (string.Equals(reader.GetString(1), "pad_color", StringComparison.OrdinalIgnoreCase))
-                    {
-                        exists = true;
-                        break;
-                    }
-                }
-            }
-
-            if (exists) return;
-
-            using var alter = _db.CreateCommand();
-            alter.CommandText = "ALTER TABLE recordings ADD COLUMN pad_color TEXT NOT NULL DEFAULT ''";
-            alter.ExecuteNonQuery();
-        }
-
-        private void EnsureLufsAndSpeechColumns()
-        {
-            var cols = new List<string>();
-            using (var info = _db.CreateCommand())
-            {
-                info.CommandText = "PRAGMA table_info(recordings)";
-                using var reader = info.ExecuteReader();
-                while (reader.Read())
-                {
-                    cols.Add(reader.GetString(1).ToLowerInvariant());
-                }
-            }
-
-            if (!cols.Contains("lufs_value"))
-            {
-                using var alter = _db.CreateCommand();
-                alter.CommandText = "ALTER TABLE recordings ADD COLUMN lufs_value REAL NULL";
-                alter.ExecuteNonQuery();
-            }
-            if (!cols.Contains("transcription"))
-            {
-                using var alter = _db.CreateCommand();
-                alter.CommandText = "ALTER TABLE recordings ADD COLUMN transcription TEXT NOT NULL DEFAULT ''";
-                alter.ExecuteNonQuery();
-            }
-            if (!cols.Contains("tags"))
-            {
-                using var alter = _db.CreateCommand();
-                alter.CommandText = "ALTER TABLE recordings ADD COLUMN tags TEXT NOT NULL DEFAULT ''";
+                alter.CommandText = alterSql;
                 alter.ExecuteNonQuery();
             }
         }
@@ -309,6 +199,7 @@ namespace PaDDY.Services
         {
             lock (_dbLock)
             {
+                if (_disposed) throw new ObjectDisposedException(nameof(RecordingStore));
                 string id = Guid.NewGuid().ToString("N");
                 using var cmd = _db.CreateCommand();
                 cmd.CommandText = """
@@ -319,7 +210,7 @@ namespace PaDDY.Services
                 cmd.Parameters.AddWithValue("@dn", displayName);
                 cmd.Parameters.AddWithValue("@codec", codec);
                 cmd.Parameters.AddWithValue("@dur", (long)duration.TotalMilliseconds);
-                cmd.Parameters.AddWithValue("@cat", createdAt.ToString("O"));
+                cmd.Parameters.AddWithValue("@cat", createdAt.ToString("O", CultureInfo.InvariantCulture));
                 cmd.Parameters.AddWithValue("@data", audioData);
                 cmd.Parameters.AddWithValue("@nd", isNonDestructive ? 1L : 0L);
                 cmd.Parameters.AddWithValue("@tstart", trimStartMs);
@@ -451,13 +342,15 @@ namespace PaDDY.Services
             {
                 if (_disposed) return;
                 using var tx = _db.BeginTransaction();
+                using var cmd = _db.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "UPDATE recordings SET sort_order=@so WHERE id=@id";
+                var pOrder = cmd.Parameters.Add("@so", SqliteType.Integer);
+                var pId = cmd.Parameters.Add("@id", SqliteType.Text);
                 for (int i = 0; i < orderedIds.Count; i++)
                 {
-                    using var cmd = _db.CreateCommand();
-                    cmd.CommandText = "UPDATE recordings SET sort_order=@so WHERE id=@id";
-                    cmd.Parameters.AddWithValue("@so", (long)i);
-                    cmd.Parameters.AddWithValue("@id", orderedIds[i]);
-                    cmd.Transaction = tx;
+                    pOrder.Value = (long)i;
+                    pId.Value = orderedIds[i];
                     cmd.ExecuteNonQuery();
                 }
                 tx.Commit();
@@ -535,7 +428,7 @@ namespace PaDDY.Services
                         DisplayName = reader.GetString(1),
                         Codec = reader.GetString(2),
                         DurationMs = reader.GetInt64(3),
-                        CreatedAt = DateTime.Parse(reader.GetString(4)),
+                        CreatedAt = DateTime.Parse(reader.GetString(4), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
                         IsFavorite = reader.GetInt64(5) != 0,
                         PadPage = reader.IsDBNull(6) ? string.Empty : reader.GetString(6),
                         SortOrder = reader.IsDBNull(7) ? 0 : reader.GetInt64(7),
@@ -573,9 +466,11 @@ namespace PaDDY.Services
 
         // ── Temp-file materialisation ──────────────────────────────────────────
 
+        private readonly object _materializeLock = new();
+
         /// <summary>
         /// Extracts recording bytes to %TEMP%\paddy-tmp\{id}.{codec} and returns the path.
-        /// Idempotent: returns existing path if the file already exists.
+        /// Idempotent and atomic under concurrency: returns existing path if present.
         /// </summary>
         public string MaterializeToTemp(string id, string codec)
         {
@@ -587,13 +482,26 @@ namespace PaDDY.Services
             if (bytes == null)
                 throw new InvalidOperationException($"Recording '{id}' not found in store.");
 
-            File.WriteAllBytes(tempPath, bytes);
+            lock (_materializeLock)
+            {
+                if (File.Exists(tempPath)) return tempPath;
+                string partPath = tempPath + "." + Guid.NewGuid().ToString("N") + ".part";
+                try
+                {
+                    File.WriteAllBytes(partPath, bytes);
+                    File.Move(partPath, tempPath, overwrite: true);
+                }
+                finally
+                {
+                    try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+                }
+            }
             return tempPath;
         }
 
         /// <summary>
         /// Ensures all recordings in the list have their audio files extracted to TempDir.
-        /// Checks disk first to skip existing files, then extracts any missing ones from DB in a thread-safe pass.
+        /// Checks disk first to skip existing files, then extracts any missing ones without holding DB lock during disk I/O.
         /// </summary>
         public void MaterializeAllMissingToTemp(IReadOnlyList<RecordingRecord> records, Action<int, int>? onProgress = null)
         {
@@ -614,25 +522,43 @@ namespace PaDDY.Services
             int total = missing.Count;
             int done = 0;
 
-            lock (_dbLock)
+            foreach (var (id, codec, tempPath) in missing)
             {
-                foreach (var (id, codec, tempPath) in missing)
+                try
                 {
-                    try
+                    byte[]? bytes;
+                    lock (_dbLock)
                     {
-                        var bytes = GetBytesInternal(id);
-                        if (bytes != null)
+                        if (_disposed) break;
+                        bytes = GetBytesInternal(id);
+                    }
+
+                    if (bytes != null)
+                    {
+                        lock (_materializeLock)
                         {
-                            File.WriteAllBytes(tempPath, bytes);
+                            if (!File.Exists(tempPath))
+                            {
+                                string partPath = tempPath + "." + Guid.NewGuid().ToString("N") + ".part";
+                                try
+                                {
+                                    File.WriteAllBytes(partPath, bytes);
+                                    File.Move(partPath, tempPath, overwrite: true);
+                                }
+                                finally
+                                {
+                                    try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+                                }
+                            }
                         }
                     }
-                    catch { }
+                }
+                catch { }
 
-                    done++;
-                    if (done % 15 == 0 || done == total)
-                    {
-                        onProgress?.Invoke(done, total);
-                    }
+                done++;
+                if (done % 15 == 0 || done == total)
+                {
+                    onProgress?.Invoke(done, total);
                 }
             }
         }

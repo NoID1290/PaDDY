@@ -817,7 +817,7 @@
                                        Style="{StaticResource ConfigLabel}"/>
                             <Slider x:Name="BufferDurationSlider"
                                     Grid.Column="1"
-                                    Minimum="1" Maximum="30" Value="10"
+                                    Minimum="1" Maximum="60" Value="10"
                                     TickFrequency="1"
                                     HorizontalAlignment="Stretch"
                                     ValueChanged="BufferDurationSlider_ValueChanged"/>

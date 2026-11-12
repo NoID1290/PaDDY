@@ -21,6 +21,7 @@ namespace NoIDSoftwork.AudioProcessor
         private readonly object _readLock = new();
 
         private int _streamHandle;
+        private int _streamGeneration;
         private IWaveProvider? _waveProvider;
         private StreamProcedure? _streamProcedure;
         private SyncProcedure? _endSyncProcedure;
@@ -129,10 +130,11 @@ namespace NoIDSoftwork.AudioProcessor
                 // Apply initial volume
                 Bass.ChannelSetAttribute(_streamHandle, ChannelAttribute.Volume, _volume);
 
-                // Set up end of stream sync notification
+                // Set up end of stream sync notification scoped to this stream generation
+                int streamGen = ++_streamGeneration;
                 _endSyncProcedure = (handle, channel, data, user) =>
                 {
-                    ThreadPool.QueueUserWorkItem(_ => OnStreamEnded());
+                    ThreadPool.QueueUserWorkItem(_ => OnStreamEnded(streamGen));
                 };
                 Bass.ChannelSetSync(_streamHandle, SyncFlags.End, 0, _endSyncProcedure, IntPtr.Zero);
             }
@@ -253,12 +255,12 @@ namespace NoIDSoftwork.AudioProcessor
             }
         }
 
-        private void OnStreamEnded()
+        private void OnStreamEnded(int streamGen)
         {
             bool shouldFire = false;
             lock (_stateLock)
             {
-                if (_playbackState == NAudioPlaybackState.Playing)
+                if (!_disposed && streamGen == _streamGeneration && _playbackState == NAudioPlaybackState.Playing)
                 {
                     _playbackState = NAudioPlaybackState.Stopped;
                     shouldFire = true;
@@ -273,6 +275,7 @@ namespace NoIDSoftwork.AudioProcessor
 
         private void FreeStream()
         {
+            _streamGeneration++;
             int handle = Interlocked.Exchange(ref _streamHandle, 0);
             if (handle != 0)
             {

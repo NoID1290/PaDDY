@@ -27,8 +27,10 @@ namespace PaDDY.Helpers
 
         public static bool PerformanceMode { get; private set; }
         public static bool AnimationsPaused { get; private set; }
+        public static string CurrentTheme { get; private set; } = DefaultTheme;
         public static string CurrentMeterSkin { get; private set; } = "default";
         public static bool MeterDigitalDots { get; private set; } = false;
+        private static string? _configuredThemeKey;
         private static double _lastWidth = 0;
 
         /// <summary>Fired when background animations are paused or resumed.</summary>
@@ -937,6 +939,8 @@ namespace PaDDY.Helpers
             if (string.IsNullOrWhiteSpace(themeKey))
                 themeKey = DefaultTheme;
 
+            _configuredThemeKey = themeKey;
+
             string targetTheme = themeKey;
             if (themeKey == "system")
             {
@@ -945,6 +949,8 @@ namespace PaDDY.Helpers
 
             if (!Palettes.ContainsKey(targetTheme))
                 targetTheme = DefaultTheme;
+
+            CurrentTheme = targetTheme;
 
             var palette = Palettes[targetTheme];
             var res = Application.Current?.Resources;
@@ -1161,20 +1167,24 @@ namespace PaDDY.Helpers
                 IntPtr hwnd = windowHelper.Handle;
                 if (hwnd == IntPtr.Zero) return;
 
-                var palette = GetPalette(themeKey ?? AppSettings.Load().Theme);
+                string requestedKey = themeKey ?? _configuredThemeKey ?? AppSettings.Load().Theme;
+                string activeKey = string.Equals(requestedKey, "system", StringComparison.OrdinalIgnoreCase)
+                    ? (IsWindowsDarkTheme() ? "dark" : "light")
+                    : requestedKey;
+
+                var palette = GetPalette(activeKey);
                 int tintColor = 0x600D0D14;
                 if (palette != null && palette.TryGetValue("WindowBgBrush", out var winBgHex))
                 {
                     var color = ParseColor(winBgHex);
                     byte alpha = color.A < 255 ? color.A : (byte)0x60;
-                    if (themeKey == "light" || themeKey == "sepia")
+                    if (activeKey == "light" || activeKey == "sepia")
                     {
                         alpha = 0x90;
                     }
                     tintColor = (alpha << 24) | (color.B << 16) | (color.G << 8) | color.R;
                 }
 
-                var activeKey = themeKey ?? AppSettings.Load().Theme;
                 var accent = new AccentPolicy
                 {
                     AccentState = (activeKey == "windows-xp" || activeKey == "windows-98") ? AccentState.ACCENT_DISABLED : AccentState.ACCENT_ENABLE_ACRYLICBLURBEHIND,
@@ -1184,17 +1194,23 @@ namespace PaDDY.Helpers
 
                 int accentStructSize = Marshal.SizeOf(accent);
                 IntPtr accentPtr = Marshal.AllocHGlobal(accentStructSize);
-                Marshal.StructureToPtr(accent, accentPtr, false);
-
-                var data = new WindowCompositionAttributeData
+                try
                 {
-                    Attribute = WindowCompositionAttribute.WCA_ACCENT_POLICY,
-                    SizeOfData = accentStructSize,
-                    Data = accentPtr
-                };
+                    Marshal.StructureToPtr(accent, accentPtr, false);
 
-                SetWindowCompositionAttribute(hwnd, ref data);
-                Marshal.FreeHGlobal(accentPtr);
+                    var data = new WindowCompositionAttributeData
+                    {
+                        Attribute = WindowCompositionAttribute.WCA_ACCENT_POLICY,
+                        SizeOfData = accentStructSize,
+                        Data = accentPtr
+                    };
+
+                    SetWindowCompositionAttribute(hwnd, ref data);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(accentPtr);
+                }
             }
             catch
             {
@@ -1668,6 +1684,7 @@ namespace PaDDY.Helpers
             };
 
             RenderOptions.SetEdgeMode(brush, EdgeMode.Aliased);
+            brush.Freeze();
             return brush;
         }
 

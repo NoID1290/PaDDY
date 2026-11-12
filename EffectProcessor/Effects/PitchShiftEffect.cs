@@ -37,7 +37,8 @@ public sealed class PitchShiftEffect : IAudioEffect
         foreach (var buf in _delayBuffers)
             Array.Clear(buf, 0, buf.Length);
         Array.Clear(_phase1, 0, _phase1.Length);
-        Array.Clear(_phase2, 0, _phase2.Length);
+        for (int ch = 0; ch < _phase2.Length; ch++)
+            _phase2[ch] = _grainSamples / 2.0; // maintain 50% crossfade offset after reset
         _writePos = 0;
     }
 

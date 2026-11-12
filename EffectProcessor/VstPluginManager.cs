@@ -6,6 +6,8 @@ namespace NoIDSoftwork.EffectProcessor.Effects
 {
     public static class VstPluginManager
     {
+        private static readonly object _extractLock = new();
+
         /// <summary>
         /// Controls whether VST3 plugins are enabled/loaded.
         /// VST3 support is experimental and only accessible in Dev Mode (Ctrl+Alt+D).
@@ -46,12 +48,11 @@ namespace NoIDSoftwork.EffectProcessor.Effects
         /// </summary>
         public static void PrewarmEmbeddedPlugins()
         {
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string appDataPluginsDir = Path.Combine(localAppData, "NoID Softwork", "PaDDY", "Plugins");
+            string appDataRoot = Path.Combine(localAppData, "NoID Softwork", "PaDDY");
 
-            EnsureEmbeddedPluginsExtracted(appDataPluginsDir);
-            EnsureEmbeddedPluginsExtracted(baseDir);
+            // EnsureEmbeddedPluginsExtracted appends "Plugins\VST2" / "Plugins\VST3" to targetBaseDir.
+            EnsureEmbeddedPluginsExtracted(appDataRoot);
         }
 
         /// <summary>
@@ -198,6 +199,8 @@ namespace NoIDSoftwork.EffectProcessor.Effects
         /// </summary>
         private static void EnsureEmbeddedPluginsExtracted(string targetBaseDir)
         {
+            lock (_extractLock)
+            {
             var assembly = typeof(VstPluginManager).Assembly;
 
             // ── VST2 plugins ──────────────────────────────────────────────
@@ -254,6 +257,7 @@ namespace NoIDSoftwork.EffectProcessor.Effects
             catch (Exception ex)
             {
                 Console.WriteLine($"Failed to unpack embedded VST3 resource 'WetReverb' to '{targetBaseDir}': {ex.Message}");
+            }
             }
         }
     }

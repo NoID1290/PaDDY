@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -41,6 +42,7 @@ namespace PaDDY
         private bool _isPreviewing;
         private bool _isStoppingPreview;
         private bool _isClipping;
+        private bool _isClosed;
 
         // Tracks the playback start wall-clock time and start position for animation restart on resize
         private DateTime _playbackStartedAt;
@@ -99,7 +101,7 @@ namespace PaDDY
         public double OutTrimEndFraction { get; private set; }
         public double OutGainDb { get; private set; }
 
-        private static readonly System.Reflection.FieldInfo? IsModalField = typeof(Window).GetField("_isModal", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        private static readonly System.Reflection.FieldInfo? IsModalField = typeof(Window).GetField("_showingAsDialog", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
 
         private bool? _dialogResult;
         public new bool? DialogResult
@@ -150,8 +152,18 @@ namespace PaDDY
             ThemeManager.ThemeChanged += OnThemeChanged;
             Closed += (_, _) =>
             {
+                _isClosed = true;
                 _waveformResizeTimer?.Stop();
                 StopPreview();
+                try
+                {
+                    if (_activeVstPluginWindow != null && _activeVstPluginWindow.IsLoaded)
+                        _activeVstPluginWindow.Close();
+                }
+                catch { }
+                foreach (var vst in _vstEffects)
+                    (vst as IDisposable)?.Dispose();
+                _vstEffects.Clear();
                 App.DebugModeChanged -= OnDebugModeChanged;
                 ThemeManager.ThemeChanged -= OnThemeChanged;
             };
@@ -209,32 +221,37 @@ namespace PaDDY
                     channels = waveFormat.Channels;
                     sampleRate = waveFormat.SampleRate;
 
+                    int safeChannels = Math.Max(1, channels);
+
                     // Pass 1: Decode all samples and accumulate min/max into a flat list.
                     // We don't know the exact sample count up-front (TotalTime estimate from
                     // different decoders can differ), so we use a dynamic list keyed by
                     // time-fraction bucket and resize at the end.
-                    float[] buffer = new float[waveFormat.SampleRate * channels]; // 1-sec chunks
-                    var dynamicPeaks = new List<(float min, float max)>();
-                    long samplesRead = 0;
-                    int read;
-
-                    // First decode pass — accumulate peaks into a per-sample list
-                    // (temporarily one entry per mono sample; we merge into width buckets below)
-                    // To avoid huge allocations we track min/max per 64-sample block
-                    const int blockSize = 64;
-                    float blockMin = 0f, blockMax = 0f;
-                    int blockCount = 0;
-
-                    if (channels == 1)
+                    float[] buffer = ArrayPool<float>.Shared.Rent(Math.Max(1, waveFormat.SampleRate) * safeChannels); // 1-sec chunks
+                    try
                     {
+                        var dynamicPeaks = new List<(float min, float max)>();
+                        long samplesRead = 0;
+                        int read;
+
+                        // To avoid huge allocations we track min/max per 64-frame block across channels
+                        // (tracking extrema across channels avoids out-of-phase stereo cancellation).
+                        const int blockSize = 64;
+                        float blockMin = 0f, blockMax = 0f;
+                        int blockCount = 0;
+
                         while ((read = sampleProvider.Read(buffer, 0, buffer.Length)) > 0)
                         {
-                            for (int i = 0; i < read; i++)
+                            int framesRead = read / safeChannels;
+                            for (int i = 0; i < framesRead; i++)
                             {
-                                float sample = buffer[i];
-
-                                if (sample < blockMin) blockMin = sample;
-                                if (sample > blockMax) blockMax = sample;
+                                int baseIdx = i * safeChannels;
+                                for (int ch = 0; ch < safeChannels; ch++)
+                                {
+                                    float sample = buffer[baseIdx + ch];
+                                    if (sample < blockMin) blockMin = sample;
+                                    if (sample > blockMax) blockMax = sample;
+                                }
                                 blockCount++;
 
                                 if (blockCount >= blockSize)
@@ -243,66 +260,23 @@ namespace PaDDY
                                     blockMin = 0f; blockMax = 0f; blockCount = 0;
                                 }
                             }
-                            samplesRead += read;
+                            samplesRead += framesRead;
                         }
+
+                        if (blockCount > 0)
+                            dynamicPeaks.Add((blockMin, blockMax));
+
+                        _rawBlockPeaks = dynamicPeaks;
                     }
-                    else if (channels == 2)
+                    finally
                     {
-                        while ((read = sampleProvider.Read(buffer, 0, buffer.Length)) > 0)
-                        {
-                            int monoRead = read / 2;
-                            for (int i = 0; i < monoRead; i++)
-                            {
-                                float sample = (buffer[i * 2] + buffer[i * 2 + 1]) * 0.5f;
-
-                                if (sample < blockMin) blockMin = sample;
-                                if (sample > blockMax) blockMax = sample;
-                                blockCount++;
-
-                                if (blockCount >= blockSize)
-                                {
-                                    dynamicPeaks.Add((blockMin, blockMax));
-                                    blockMin = 0f; blockMax = 0f; blockCount = 0;
-                                }
-                            }
-                            samplesRead += monoRead;
-                        }
+                        ArrayPool<float>.Shared.Return(buffer);
                     }
-                    else
-                    {
-                        while ((read = sampleProvider.Read(buffer, 0, buffer.Length)) > 0)
-                        {
-                            int monoRead = read / channels;
-                            for (int i = 0; i < monoRead; i++)
-                            {
-                                float sample = 0f;
-                                for (int ch = 0; ch < channels; ch++)
-                                    sample += buffer[i * channels + ch];
-                                sample /= channels;
-
-                                if (sample < blockMin) blockMin = sample;
-                                if (sample > blockMax) blockMax = sample;
-                                blockCount++;
-
-                                if (blockCount >= blockSize)
-                                {
-                                    dynamicPeaks.Add((blockMin, blockMax));
-                                    blockMin = 0f; blockMax = 0f; blockCount = 0;
-                                }
-                            }
-                            samplesRead += monoRead;
-                        }
-                    }
-
-                    if (blockCount > 0)
-                        dynamicPeaks.Add((blockMin, blockMax));
-
-                    _rawBlockPeaks = dynamicPeaks;
                 });
 
-                IEffectChain localPerClipChain = null;
+                IEffectChain? localPerClipChain = null;
                 var localVstEffects = new List<IVstEffect>();
-                string recordingId = _recordingId;
+                string? recordingId = _recordingId;
 
                 var vstLoadTask = System.Threading.Tasks.Task.Run(() =>
                 {
@@ -366,7 +340,14 @@ namespace PaDDY
 
                 await System.Threading.Tasks.Task.WhenAll(audioLoadTask, vstLoadTask);
 
-                _perClipChain = localPerClipChain;
+                if (_isClosed)
+                {
+                    foreach (var vst in localVstEffects)
+                        (vst as IDisposable)?.Dispose();
+                    return;
+                }
+
+                _perClipChain = localPerClipChain ?? EffectChainFactory.CreatePerClip();
                 _vstEffects.AddRange(localVstEffects);
 
                 success = true;
@@ -430,19 +411,22 @@ namespace PaDDY
             GainSlider.Value = _gainDb;
 
             // Setup effect controls from local per clip chain
-            foreach (var effect in _perClipChain.Effects)
+            if (_perClipChain != null)
             {
-                switch (effect)
+                foreach (var effect in _perClipChain.Effects)
                 {
-                    case FadeEffect f: _fade = f; break;
-                    case NoiseGateEffect g: _gate = g; break;
-                    case PitchShiftEffect p: _pitchShift = p; break;
-                    case EchoEffect ec: _echo = ec; break;
-                    case EqualizerEffect q: _eq = q; break;
-                    case CompressorEffect c: _compressor = c; break;
-                    case DistortionEffect d: _distortion = d; break;
-                    case ReverbEffect r: _reverb = r; break;
-                    case RemasterEffect rm: _remaster = rm; break;
+                    switch (effect)
+                    {
+                        case FadeEffect f: _fade = f; break;
+                        case NoiseGateEffect g: _gate = g; break;
+                        case PitchShiftEffect p: _pitchShift = p; break;
+                        case EchoEffect ec: _echo = ec; break;
+                        case EqualizerEffect q: _eq = q; break;
+                        case CompressorEffect c: _compressor = c; break;
+                        case DistortionEffect d: _distortion = d; break;
+                        case ReverbEffect r: _reverb = r; break;
+                        case RemasterEffect rm: _remaster = rm; break;
+                    }
                 }
             }
             LoadEffectValues();
@@ -525,18 +509,27 @@ namespace PaDDY
         {
             if (_rawBlockPeaks == null || width <= 0) return;
             var peaks = new (float min, float max)[width];
-            for (int i = 0; i < width; i++) peaks[i] = (0f, 0f);
 
             int dynCount = _rawBlockPeaks.Count;
             if (dynCount > 0)
             {
-                for (int bi = 0; bi < dynCount; bi++)
+                if (dynCount < width)
                 {
-                    int bucket = (int)((long)bi * width / dynCount);
-                    if (bucket >= width) bucket = width - 1;
-                    var (dMin, dMax) = _rawBlockPeaks[bi];
-                    if (dMin < peaks[bucket].min) peaks[bucket] = (dMin, peaks[bucket].max);
-                    if (dMax > peaks[bucket].max) peaks[bucket] = (peaks[bucket].min, dMax);
+                    for (int x = 0; x < width; x++)
+                    {
+                        int bi = Math.Min(dynCount - 1, (int)((long)x * dynCount / width));
+                        peaks[x] = _rawBlockPeaks[bi];
+                    }
+                }
+                else
+                {
+                    for (int bi = 0; bi < dynCount; bi++)
+                    {
+                        int bucket = Math.Min(width - 1, (int)((long)bi * width / dynCount));
+                        var (dMin, dMax) = _rawBlockPeaks[bi];
+                        if (dMin < peaks[bucket].min) peaks[bucket] = (dMin, peaks[bucket].max);
+                        if (dMax > peaks[bucket].max) peaks[bucket] = (peaks[bucket].min, dMax);
+                    }
                 }
             }
             _originalPeaks = peaks;
@@ -549,6 +542,7 @@ namespace PaDDY
                 ZoomLabel.Text = $"{e.NewValue:0.0}x";
             }
             UpdateWaveformZoom();
+            UpdateHandlePositions();
             UpdateTimeLabels();
         }
 
@@ -560,6 +554,7 @@ namespace PaDDY
         private void WaveformScrollViewer_SizeChanged(object sender, SizeChangedEventArgs e)
         {
             UpdateWaveformZoom();
+            UpdateHandlePositions();
             UpdateTimeLabels();
         }
 
@@ -567,6 +562,7 @@ namespace PaDDY
         {
             if (e.HorizontalChange != 0 || e.ExtentWidthChange != 0 || e.ViewportWidthChange != 0)
             {
+                UpdateHandlePositions();
                 UpdateTimeLabels();
             }
         }
@@ -636,19 +632,18 @@ namespace PaDDY
                 int monoRead = read / channels;
                 for (int i = 0; i < monoRead; i++)
                 {
-                    float sample = 0f;
-                    for (int ch = 0; ch < channels; ch++)
-                        sample += buffer[i * channels + ch];
-                    sample /= channels;
-
                     long monoIndex = samplesRead + i;
                     int bucket = totalMonoSamples > 0
                         ? (int)(monoIndex * width / totalMonoSamples)
                         : 0;
                     if (bucket >= width) bucket = width - 1;
 
-                    if (sample < peaks[bucket].min) peaks[bucket] = (sample, peaks[bucket].max);
-                    if (sample > peaks[bucket].max) peaks[bucket] = (peaks[bucket].min, sample);
+                    for (int ch = 0; ch < channels; ch++)
+                    {
+                        float sample = buffer[i * channels + ch];
+                        if (sample < peaks[bucket].min) peaks[bucket] = (sample, peaks[bucket].max);
+                        if (sample > peaks[bucket].max) peaks[bucket] = (peaks[bucket].min, sample);
+                    }
                 }
                 samplesRead += monoRead;
             }
@@ -750,16 +745,47 @@ namespace PaDDY
         }
 
 
+        private double GetMinTrimFraction()
+        {
+            if (_totalDurationSeconds <= 0) return 0.0;
+            return Math.Min(1.0, MinTrimSeconds / _totalDurationSeconds);
+        }
+
+        private void GetVisibleFractionWindow(out double visibleStartFrac, out double visibleSpanFrac)
+        {
+            visibleStartFrac = 0.0;
+            visibleSpanFrac = 1.0;
+
+            if (ZoomSlider != null && ZoomSlider.Value > 1.0 && WaveformScrollViewer != null && WaveformGrid != null)
+            {
+                double viewportWidth = WaveformScrollViewer.ActualWidth;
+                double totalWidth = WaveformGrid.ActualWidth;
+                if (viewportWidth > 0 && totalWidth > viewportWidth)
+                {
+                    visibleStartFrac = Math.Clamp(WaveformScrollViewer.HorizontalOffset / totalWidth, 0.0, 1.0);
+                    visibleSpanFrac = Math.Clamp(viewportWidth / totalWidth, 1e-6, 1.0);
+                }
+            }
+        }
+
+        private double GetEffectiveFullDragWidth()
+        {
+            GetVisibleFractionWindow(out _, out double visibleSpanFrac);
+            double barW = TrimBarGrid != null && TrimBarGrid.ActualWidth > 0 ? TrimBarGrid.ActualWidth : _waveformWidth;
+            return barW > 0 ? barW / visibleSpanFrac : _waveformWidth;
+        }
+
         // ── Handle dragging ─────────────────────────────────────────────────
 
         private void LeftHandle_DragDelta(object sender, DragDeltaEventArgs e)
         {
-            double waveWidth = _waveformWidth;
-            if (waveWidth <= 0) return;
+            double fullWidth = GetEffectiveFullDragWidth();
+            if (fullWidth <= 0) return;
 
-            double minTrimFraction = MinTrimSeconds / _totalDurationSeconds;
-            double delta = e.HorizontalChange / waveWidth;
-            _trimStartFraction = Math.Clamp(_trimStartFraction + delta, 0.0, _trimEndFraction - minTrimFraction);
+            double minTrimFraction = GetMinTrimFraction();
+            double delta = e.HorizontalChange / fullWidth;
+            double maxStart = Math.Max(0.0, _trimEndFraction - minTrimFraction);
+            _trimStartFraction = Math.Clamp(_trimStartFraction + delta, 0.0, maxStart);
 
             UpdateHandlePositions();
             UpdateTimeLabels();
@@ -767,12 +793,13 @@ namespace PaDDY
 
         private void RightHandle_DragDelta(object sender, DragDeltaEventArgs e)
         {
-            double waveWidth = _waveformWidth;
-            if (waveWidth <= 0) return;
+            double fullWidth = GetEffectiveFullDragWidth();
+            if (fullWidth <= 0) return;
 
-            double minTrimFraction = MinTrimSeconds / _totalDurationSeconds;
-            double delta = e.HorizontalChange / waveWidth;
-            _trimEndFraction = Math.Clamp(_trimEndFraction + delta, _trimStartFraction + minTrimFraction, 1.0);
+            double minTrimFraction = GetMinTrimFraction();
+            double delta = e.HorizontalChange / fullWidth;
+            double minEnd = Math.Min(1.0, _trimStartFraction + minTrimFraction);
+            _trimEndFraction = Math.Clamp(_trimEndFraction + delta, minEnd, 1.0);
 
             UpdateHandlePositions();
             UpdateTimeLabels();
@@ -786,18 +813,25 @@ namespace PaDDY
             double leftPx = _trimStartFraction * w;
             double rightPx = (1.0 - _trimEndFraction) * w;
 
-            double maxLeftMargin = Math.Max(0, w - LeftHandle.Width);
-            double maxRightMargin = Math.Max(0, w - RightHandle.Width);
+            LeftOverlay.Width = Math.Max(0, leftPx);
+            RightOverlay.Width = Math.Max(0, rightPx);
 
-            // Keep handles visible at the waveform edges and centered on trim boundaries.
-            double leftMargin = Math.Clamp(leftPx - (LeftHandle.Width / 2.0), 0, maxLeftMargin);
-            double rightMargin = Math.Clamp(rightPx - (RightHandle.Width / 2.0), 0, maxRightMargin);
+            GetVisibleFractionWindow(out double visibleStartFrac, out double visibleSpanFrac);
+            double barW = TrimBarGrid != null && TrimBarGrid.ActualWidth > 0 ? TrimBarGrid.ActualWidth : w;
+            double visibleEndFrac = Math.Min(1.0, visibleStartFrac + visibleSpanFrac);
+
+            double handleLeftPx = ((_trimStartFraction - visibleStartFrac) / visibleSpanFrac) * barW;
+            double handleRightPx = ((visibleEndFrac - _trimEndFraction) / visibleSpanFrac) * barW;
+
+            double maxLeftMargin = Math.Max(0, barW - LeftHandle.Width);
+            double maxRightMargin = Math.Max(0, barW - RightHandle.Width);
+
+            // Keep handles visible at the strip edges and aligned with the visible zoomed timeline.
+            double leftMargin = Math.Clamp(handleLeftPx - (LeftHandle.Width / 2.0), 0, maxLeftMargin);
+            double rightMargin = Math.Clamp(handleRightPx - (RightHandle.Width / 2.0), 0, maxRightMargin);
 
             LeftHandle.Margin = new Thickness(leftMargin, 0, 0, 0);
             RightHandle.Margin = new Thickness(0, 0, rightMargin, 0);
-
-            LeftOverlay.Width = Math.Max(0, leftPx);
-            RightOverlay.Width = Math.Max(0, rightPx);
         }
 
         private void UpdateTimeLabels()
@@ -830,7 +864,7 @@ namespace PaDDY
             EndTimeLabel.Text = FormatTime(TimeSpan.FromSeconds(rangeEndSec));
             TrimmedDurationLabel.Text = string.Format(LocalizationManager.Instance["TrimmedLabel"], FormatTime(TimeSpan.FromSeconds(trimmed)));
 
-            SaveBtn.IsEnabled = trimmed >= MinTrimSeconds;
+            SaveBtn.IsEnabled = totalSec > 0 && (totalSec < MinTrimSeconds || trimmed >= MinTrimSeconds);
 
             // Dynamically update intermediate timecode markers (TimeMarker1..4)
             if (TimeMarkersGrid != null && TimeMarker1 != null && TimeMarker2 != null && TimeMarker3 != null && TimeMarker4 != null)
@@ -1458,7 +1492,6 @@ namespace PaDDY
                 _remaster.Ratio = RemasterRatioSlider.Value;
                 _remaster.LimiterCeilingDb = RemasterCeilingSlider.Value;
             }
-            SaveEffectSettings();
         }
 
         private void RemasterPresetCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1675,7 +1708,7 @@ namespace PaDDY
                 RemasterPunchSlider.Value = 0;
                 RemasterBrillianceSlider.Value = 0;
                 RemasterWidthSlider.Value = 1.0;
-                RemasterDriveSlider.Value = 1.0;
+                RemasterDriveSlider.Value = 0.15;
                 RemasterRatioSlider.Value = 2.0;
                 RemasterCeilingSlider.Value = -0.1;
             }
@@ -1735,7 +1768,7 @@ namespace PaDDY
                 RemasterPunchSlider.Value = 0;
                 RemasterBrillianceSlider.Value = 0;
                 RemasterWidthSlider.Value = 1.0;
-                RemasterDriveSlider.Value = 1.0;
+                RemasterDriveSlider.Value = 0.15;
                 RemasterRatioSlider.Value = 2.0;
                 RemasterCeilingSlider.Value = -0.1;
             }
@@ -1827,8 +1860,9 @@ namespace PaDDY
                 currentFraction = _trimStartFraction;
             }
 
-            double minTrimFraction = MinTrimSeconds / _totalDurationSeconds;
-            _trimStartFraction = Math.Clamp(currentFraction, 0.0, _trimEndFraction - minTrimFraction);
+            double minTrimFraction = GetMinTrimFraction();
+            double maxStart = Math.Max(0.0, _trimEndFraction - minTrimFraction);
+            _trimStartFraction = Math.Clamp(currentFraction, 0.0, maxStart);
 
             UpdateHandlePositions();
             UpdateTimeLabels();
@@ -1850,8 +1884,9 @@ namespace PaDDY
                 currentFraction = _trimEndFraction;
             }
 
-            double minTrimFraction = MinTrimSeconds / _totalDurationSeconds;
-            _trimEndFraction = Math.Clamp(currentFraction, _trimStartFraction + minTrimFraction, 1.0);
+            double minTrimFraction = GetMinTrimFraction();
+            double minEnd = Math.Min(1.0, _trimStartFraction + minTrimFraction);
+            _trimEndFraction = Math.Clamp(currentFraction, minEnd, 1.0);
 
             UpdateHandlePositions();
             UpdateTimeLabels();
@@ -1932,13 +1967,17 @@ namespace PaDDY
         {
             Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (_isClosed) return;
+                if (sender is IWavePlayer stoppedPlayer && _player != null && !ReferenceEquals(_player, stoppedPlayer))
+                    return;
+
                 bool shouldLoop = e.Exception == null &&
                                   _isPreviewing &&
                                   LoopToggle.IsChecked == true;
 
                 StopPreview(false);
 
-                if (shouldLoop && IsLoaded)
+                if (shouldLoop && IsLoaded && !_isClosed)
                     StartPreview();
             }));
         }
@@ -2029,16 +2068,20 @@ namespace PaDDY
 
         private void OnMeterStreamVolume(object? sender, NAudio.Wave.SampleProviders.StreamVolumeEventArgs e)
         {
+            if (_isClosed || !_isPreviewing) return;
             var snapshot = (float[])e.MaxSampleValues.Clone();
             Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (_isClosed || !_isPreviewing) return;
+
                 if (!_isClipping && Array.Exists(snapshot, sample => sample >= 1.0f))
                 {
                     _isClipping = true;
                     ClipAlertButton.Visibility = Visibility.Visible;
                 }
 
-                UpdateVertMeter(snapshot);
+                if (VertMeterHost != null && VertMeterHost.Visibility == Visibility.Visible)
+                    UpdateVertMeter(snapshot);
                 if (snapshot.Length > 0)
                 {
                     MasterSpectrumVisualizer?.SetAudioLevel(snapshot[0]);
@@ -2210,7 +2253,7 @@ namespace PaDDY
 
         // ── Save (destructive trim) ────────────────────────────────────────
 
-        private void SaveBtn_Click(object sender, RoutedEventArgs e)
+        private async void SaveBtn_Click(object sender, RoutedEventArgs e)
         {
             StopPreview();
 
@@ -2219,7 +2262,8 @@ namespace PaDDY
 
             bool noTrim = _trimStartFraction <= 0.001 && _trimEndFraction >= 0.999;
             bool noGain = Math.Abs(_gainDb) < 0.01;
-            bool noEffects = GetOrLoadEffectChain().Effects.All(e => !e.IsEnabled);
+            var effectChain = GetOrLoadEffectChain();
+            bool noEffects = effectChain.Effects.All(eff => !eff.IsEnabled);
 
             if (NonDestructiveCheckBox.IsChecked == true)
             {
@@ -2232,117 +2276,62 @@ namespace PaDDY
                 return;
             }
 
-            // Destructive Save: clear per-clip effects first
-            if (!string.IsNullOrEmpty(_recordingId))
-            {
-                try
-                {
-                    var settings = EffectSettingsManager.Load();
-                    settings.PerClipChains.Remove(_recordingId!);
-                    EffectSettingsManager.Save(settings);
-                }
-                catch { }
-            }
-
             OutIsNonDestructive = false;
 
             // Nothing to do — no trim, no gain, no enabled effects
             if (noTrim && noGain && noEffects)
             {
+                ClearSavedPerClipChain();
                 DialogResult = true;
                 return;
             }
 
+            float gainFactor = noGain ? 1f : GainDbToFactor(_gainDb);
             string tempPath = _filePath + ".trim.tmp";
+
+            SetActionButtonsEnabled(false);
+            AudioEditorLoadingOverlay?.Show("Applying edits...");
             try
             {
-                using (var reader = AudioReaderFactory.Open(_filePath))
+                bool written = await System.Threading.Tasks.Task.Run(() =>
+                    ProcessAudioRangeToFile(_filePath, tempPath, startSec, endSec, noGain, gainFactor, effectChain));
+
+                if (!written)
                 {
-                    var format = reader.WaveFormat;
-
-                    // Seek to trim start.
-                    // For Opus: SeekTo can surface stale packets, so use decode-and-discard.
-                    // For FLAC: FlacReaderAdapter.CurrentTime now seeks via FlakeReader.Position,
-                    //   which is sample-frame accurate and does not silently fail.
-                    // For all other formats: CurrentTime seek is reliable.
-                    string fileExt = Path.GetExtension(_filePath).TrimStart('.').ToLowerInvariant();
-                    if (startSec > 0.001)
-                    {
-                        if (fileExt == "opus")
-                        {
-                            // Opus still needs decode-and-discard because SeekTo can surface stale packets.
-                            int blockAlignSkip = format.BlockAlign;
-                            long skipBytes = (long)(startSec * format.AverageBytesPerSecond);
-                            skipBytes = skipBytes / blockAlignSkip * blockAlignSkip;
-                            byte[] skipBuf = new byte[Math.Min(65536, (int)Math.Min(skipBytes, 65536L))];
-                            long skipped = 0;
-                            while (skipped < skipBytes)
-                            {
-                                int toSkip = (int)Math.Min(skipBuf.Length, skipBytes - skipped);
-                                int readSkip = reader.Read(skipBuf, 0, toSkip);
-                                if (readSkip == 0) break;
-                                skipped += readSkip;
-                            }
-                        }
-                        else
-                        {
-                            reader.CurrentTime = TimeSpan.FromSeconds(startSec);
-                        }
-                    }
-
-                    // Duration of the trimmed region.
-                    // Use frame count to avoid AverageBytesPerSecond estimation errors
-                    // (especially relevant for FLAC where the PCM layout from FlakeReader
-                    //  is now exact integer PCM and sampleRate * blockAlign is the real rate).
-                    double trimDuration = endSec - startSec;
-                    int blockAlign = format.BlockAlign;
-                    long framesToWrite = (long)(trimDuration * format.SampleRate);
-                    if (framesToWrite <= 0) return;
-
-                    float gainFactor = noGain ? 1f : (float)Math.Pow(10.0, _gainDb / 20.0);
-
-                    var effectChain = GetOrLoadEffectChain();
-                    PrepareEffectChain(effectChain, trimDuration,
-                        (double)format.SampleRate);
-
-                    using var recorder = StreamingRecorderFactory.CreateForFile(_filePath);
-                    recorder.BeginRecording(tempPath, format);
-
-                    byte[] buffer = new byte[format.SampleRate * blockAlign];
-                    long framesWritten = 0;
-                    while (framesWritten < framesToWrite)
-                    {
-                        long framesRemaining = framesToWrite - framesWritten;
-                        int toRead = (int)Math.Min(buffer.Length, framesRemaining * blockAlign);
-                        int read = reader.Read(buffer, 0, toRead);
-                        if (read == 0) break;
-                        int alignedRead = AlignRecordedByteCount(read, format);
-                        if (alignedRead <= 0) continue;
-                        if (!noGain)
-                            ApplyGainToBuffer(buffer, alignedRead, format, gainFactor);
-                        ApplyEffectsToBuffer(buffer, alignedRead, format, effectChain);
-                        recorder.AppendSamples(buffer, 0, alignedRead);
-                        framesWritten += alignedRead / blockAlign;
-                    }
-                    recorder.Finish();
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                    return;
                 }
 
-                // Replace original with trimmed file
-                File.Delete(_filePath);
-                File.Move(tempPath, _filePath);
+                // Atomically replace original with trimmed file
+                File.Move(tempPath, _filePath, overwrite: true);
 
-                DialogResult = true;
+                // Clear saved non-destructive per-clip effects only after destructive save succeeds
+                ClearSavedPerClipChain();
+
+                if (!_isClosed)
+                    DialogResult = true;
             }
             catch (Exception ex)
             {
                 try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
-                System.Windows.MessageBox.Show($"Trim failed:\n{ex.Message}", "PaDDY",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (!_isClosed)
+                {
+                    System.Windows.MessageBox.Show(this, $"Trim failed:\n{ex.Message}", "PaDDY",
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }
+            finally
+            {
+                if (!_isClosed)
+                {
+                    AudioEditorLoadingOverlay?.Hide(instantly: true);
+                    SetActionButtonsEnabled(true);
+                }
             }
         }
         // ── Save as Copy ─────────────────────────────────────────────────
 
-        private void SaveCopyBtn_Click(object sender, RoutedEventArgs e)
+        private async void SaveCopyBtn_Click(object sender, RoutedEventArgs e)
         {
             StopPreview();
 
@@ -2351,7 +2340,8 @@ namespace PaDDY
 
             bool noTrim = _trimStartFraction <= 0.001 && _trimEndFraction >= 0.999;
             bool noGain = Math.Abs(_gainDb) < 0.01;
-            bool noEffects = GetOrLoadEffectChain().Effects.All(e => !e.IsEnabled);
+            var effectChain = GetOrLoadEffectChain();
+            bool noEffects = effectChain.Effects.All(eff => !eff.IsEnabled);
 
             // Generate a unique copy path
             string dir = Path.GetDirectoryName(_filePath)!;
@@ -2372,84 +2362,153 @@ namespace PaDDY
                 }
                 catch (Exception ex)
                 {
-                    System.Windows.MessageBox.Show($"Copy failed:\n{ex.Message}", "PaDDY",
+                    System.Windows.MessageBox.Show(this, $"Copy failed:\n{ex.Message}", "PaDDY",
                         MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
                 return;
             }
 
+            float gainFactor = noGain ? 1f : GainDbToFactor(_gainDb);
             string tempPath = copyPath + ".tmp";
+
+            SetActionButtonsEnabled(false);
+            AudioEditorLoadingOverlay?.Show("Saving copy...");
             try
             {
-                using (var reader = AudioReaderFactory.Open(_filePath))
+                bool written = await System.Threading.Tasks.Task.Run(() =>
+                    ProcessAudioRangeToFile(_filePath, tempPath, startSec, endSec, noGain, gainFactor, effectChain));
+
+                if (!written)
                 {
-                    var format = reader.WaveFormat;
-                    string fileExt = ext.TrimStart('.').ToLowerInvariant();
-                    if (startSec > 0.001)
-                    {
-                        if (fileExt == "opus")
-                        {
-                            long skipBytes = (long)(startSec * format.AverageBytesPerSecond);
-                            skipBytes = skipBytes / format.BlockAlign * format.BlockAlign;
-                            byte[] skipBuf = new byte[Math.Min(65536, (int)Math.Min(skipBytes, 65536L))];
-                            long skipped = 0;
-                            while (skipped < skipBytes)
-                            {
-                                int toSkip = (int)Math.Min(skipBuf.Length, skipBytes - skipped);
-                                int readSkip = reader.Read(skipBuf, 0, toSkip);
-                                if (readSkip == 0) break;
-                                skipped += readSkip;
-                            }
-                        }
-                        else
-                        {
-                            reader.CurrentTime = TimeSpan.FromSeconds(startSec);
-                        }
-                    }
-
-                    double trimDuration = endSec - startSec;
-                    int blockAlign = format.BlockAlign;
-                    long framesToWrite = (long)(trimDuration * format.SampleRate);
-                    if (framesToWrite <= 0) return;
-
-                    float gainFactor = noGain ? 1f : (float)Math.Pow(10.0, _gainDb / 20.0);
-
-                    var effectChain = GetOrLoadEffectChain();
-                    PrepareEffectChain(effectChain, trimDuration,
-                        (double)format.SampleRate);
-
-                    using var recorder = StreamingRecorderFactory.CreateForFile(_filePath);
-                    recorder.BeginRecording(tempPath, format);
-
-                    byte[] buffer = new byte[format.SampleRate * blockAlign];
-                    long framesWritten = 0;
-                    while (framesWritten < framesToWrite)
-                    {
-                        long framesRemaining = framesToWrite - framesWritten;
-                        int toRead = (int)Math.Min(buffer.Length, framesRemaining * blockAlign);
-                        int read = reader.Read(buffer, 0, toRead);
-                        if (read == 0) break;
-                        int alignedRead = AlignRecordedByteCount(read, format);
-                        if (alignedRead <= 0) continue;
-                        if (!noGain)
-                            ApplyGainToBuffer(buffer, alignedRead, format, gainFactor);
-                        ApplyEffectsToBuffer(buffer, alignedRead, format, effectChain);
-                        recorder.AppendSamples(buffer, 0, alignedRead);
-                        framesWritten += alignedRead / blockAlign;
-                    }
-                    recorder.Finish();
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                    return;
                 }
 
-                File.Move(tempPath, copyPath);
+                File.Move(tempPath, copyPath, overwrite: true);
                 CopyFilePath = copyPath;
-                DialogResult = true;
+                if (!_isClosed)
+                    DialogResult = true;
             }
             catch (Exception ex)
             {
                 try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
-                System.Windows.MessageBox.Show($"Save as copy failed:\n{ex.Message}", "PaDDY",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (!_isClosed)
+                {
+                    System.Windows.MessageBox.Show(this, $"Save as copy failed:\n{ex.Message}", "PaDDY",
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
+            finally
+            {
+                if (!_isClosed)
+                {
+                    AudioEditorLoadingOverlay?.Hide(instantly: true);
+                    SetActionButtonsEnabled(true);
+                }
+            }
+        }
+
+        private void ClearSavedPerClipChain()
+        {
+            if (string.IsNullOrEmpty(_recordingId)) return;
+            try
+            {
+                var settings = EffectSettingsManager.Load();
+                if (settings.PerClipChains.Remove(_recordingId!))
+                    EffectSettingsManager.Save(settings);
+            }
+            catch { }
+        }
+
+        private void SetActionButtonsEnabled(bool enabled)
+        {
+            if (SaveBtn != null) SaveBtn.IsEnabled = enabled;
+            if (SaveCopyBtn != null) SaveCopyBtn.IsEnabled = enabled;
+            if (ResetAllBtn != null) ResetAllBtn.IsEnabled = enabled;
+            if (CancelBtn != null) CancelBtn.IsEnabled = enabled;
+        }
+
+        private static bool ProcessAudioRangeToFile(
+            string sourcePath,
+            string destPath,
+            double startSec,
+            double endSec,
+            bool noGain,
+            float gainFactor,
+            IEffectChain effectChain)
+        {
+            using var reader = AudioReaderFactory.Open(sourcePath);
+            var format = reader.WaveFormat;
+            int blockAlign = Math.Max(1, format.BlockAlign);
+
+            // Seek to trim start.
+            // For Opus: SeekTo can surface stale packets, so use decode-and-discard.
+            string fileExt = Path.GetExtension(sourcePath).TrimStart('.').ToLowerInvariant();
+            if (startSec > 0.001)
+            {
+                if (fileExt == "opus")
+                {
+                    long skipBytes = (long)(startSec * format.AverageBytesPerSecond);
+                    skipBytes = skipBytes / blockAlign * blockAlign;
+                    int skipBufSize = (int)Math.Min(65536, Math.Max(blockAlign, skipBytes));
+                    byte[] skipBuf = ArrayPool<byte>.Shared.Rent(skipBufSize);
+                    try
+                    {
+                        long skipped = 0;
+                        while (skipped < skipBytes)
+                        {
+                            int toSkip = (int)Math.Min(skipBufSize, skipBytes - skipped);
+                            int readSkip = reader.Read(skipBuf, 0, toSkip);
+                            if (readSkip == 0) break;
+                            skipped += readSkip;
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(skipBuf);
+                    }
+                }
+                else
+                {
+                    reader.CurrentTime = TimeSpan.FromSeconds(startSec);
+                }
+            }
+
+            double trimDuration = endSec - startSec;
+            long framesToWrite = (long)(trimDuration * format.SampleRate);
+            if (framesToWrite <= 0) return false;
+
+            PrepareEffectChain(effectChain, trimDuration, format.SampleRate);
+
+            using var recorder = StreamingRecorderFactory.CreateForFile(sourcePath);
+            recorder.BeginRecording(destPath, format);
+
+            int chunkSize = Math.Max(blockAlign, format.SampleRate * blockAlign);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(chunkSize);
+            try
+            {
+                long framesWritten = 0;
+                while (framesWritten < framesToWrite)
+                {
+                    long framesRemaining = framesToWrite - framesWritten;
+                    int toRead = (int)Math.Min(chunkSize, framesRemaining * blockAlign);
+                    int read = reader.Read(buffer, 0, toRead);
+                    if (read == 0) break;
+                    int alignedRead = AlignRecordedByteCount(read, format);
+                    if (alignedRead <= 0) continue;
+                    if (!noGain)
+                        ApplyGainToBuffer(buffer, alignedRead, format, gainFactor);
+                    ApplyEffectsToBuffer(buffer, alignedRead, format, effectChain);
+                    recorder.AppendSamples(buffer, 0, alignedRead);
+                    framesWritten += alignedRead / blockAlign;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+            recorder.Finish();
+            return true;
         }
         // ── Helpers ─────────────────────────────────────────────────────────
 
@@ -2490,59 +2549,69 @@ namespace PaDDY
             int sampleCount = count / bps;
             if (sampleCount <= 0) return;
 
-            var floats = new float[sampleCount];
-
-            if (format.Encoding == WaveFormatEncoding.IeeeFloat && bps == 4)
+            var floats = ArrayPool<float>.Shared.Rent(sampleCount);
+            try
             {
-                Buffer.BlockCopy(buffer, 0, floats, 0, sampleCount * 4);
-            }
-            else if (format.Encoding == WaveFormatEncoding.Pcm && bps == 2)
-            {
-                for (int i = 0; i < sampleCount; i++)
-                    floats[i] = BitConverter.ToInt16(buffer, i * 2) / 32768f;
-            }
-            else if (format.Encoding == WaveFormatEncoding.Pcm && bps == 3)
-            {
-                for (int i = 0; i < sampleCount; i++)
-                    floats[i] = ReadPcm24(buffer, i * 3) / 8388608f;
-            }
-            else if (format.Encoding == WaveFormatEncoding.Pcm && bps == 4)
-            {
-                for (int i = 0; i < sampleCount; i++)
-                    floats[i] = BitConverter.ToInt32(buffer, i * 4) / 2147483648f;
-            }
-            else return; // unsupported format
-
-            chain.ProcessBuffer(floats, 0, sampleCount, format.Channels, format.SampleRate);
-
-            if (format.Encoding == WaveFormatEncoding.IeeeFloat && bps == 4)
-            {
-                Buffer.BlockCopy(floats, 0, buffer, 0, sampleCount * 4);
-            }
-            else if (format.Encoding == WaveFormatEncoding.Pcm && bps == 2)
-            {
-                for (int i = 0; i < sampleCount; i++)
+                if (format.Encoding == WaveFormatEncoding.IeeeFloat && bps == 4)
                 {
-                    short s = (short)Math.Clamp((int)(floats[i] * 32768f), short.MinValue, short.MaxValue);
-                    buffer[i * 2] = (byte)(s & 0xFF);
-                    buffer[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+                    Buffer.BlockCopy(buffer, 0, floats, 0, sampleCount * 4);
+                }
+                else if (format.Encoding == WaveFormatEncoding.Pcm && bps == 2)
+                {
+                    for (int i = 0; i < sampleCount; i++)
+                        floats[i] = BitConverter.ToInt16(buffer, i * 2) / 32768f;
+                }
+                else if (format.Encoding == WaveFormatEncoding.Pcm && bps == 3)
+                {
+                    for (int i = 0; i < sampleCount; i++)
+                        floats[i] = ReadPcm24(buffer, i * 3) / 8388608f;
+                }
+                else if (format.Encoding == WaveFormatEncoding.Pcm && bps == 4)
+                {
+                    for (int i = 0; i < sampleCount; i++)
+                        floats[i] = BitConverter.ToInt32(buffer, i * 4) / 2147483648f;
+                }
+                else return; // unsupported format
+
+                chain.ProcessBuffer(floats, 0, sampleCount, format.Channels, format.SampleRate);
+
+                if (format.Encoding == WaveFormatEncoding.IeeeFloat && bps == 4)
+                {
+                    for (int i = 0; i < sampleCount; i++)
+                        floats[i] = float.IsFinite(floats[i]) ? Math.Clamp(floats[i], -1f, 1f) : 0f;
+                    Buffer.BlockCopy(floats, 0, buffer, 0, sampleCount * 4);
+                }
+                else if (format.Encoding == WaveFormatEncoding.Pcm && bps == 2)
+                {
+                    for (int i = 0; i < sampleCount; i++)
+                    {
+                        float f = float.IsFinite(floats[i]) ? Math.Clamp(floats[i], -1f, 1f) : 0f;
+                        short s = (short)Math.Clamp((int)(f * 32767f), short.MinValue, short.MaxValue);
+                        buffer[i * 2] = (byte)(s & 0xFF);
+                        buffer[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+                    }
+                }
+                else if (format.Encoding == WaveFormatEncoding.Pcm && bps == 3)
+                {
+                    for (int i = 0; i < sampleCount; i++)
+                    {
+                        float f = float.IsFinite(floats[i]) ? Math.Clamp(floats[i], -1f, 1f) : 0f;
+                        WritePcm24(buffer, i * 3, Math.Clamp((int)(f * 8388607f), -8388608, 8388607));
+                    }
+                }
+                else if (format.Encoding == WaveFormatEncoding.Pcm && bps == 4)
+                {
+                    for (int i = 0; i < sampleCount; i++)
+                    {
+                        float f = float.IsFinite(floats[i]) ? Math.Clamp(floats[i], -1f, 1f) : 0f;
+                        int s = (int)Math.Clamp((long)(f * 2147483647.0), int.MinValue, int.MaxValue);
+                        BitConverter.TryWriteBytes(buffer.AsSpan(i * 4, 4), s);
+                    }
                 }
             }
-            else if (format.Encoding == WaveFormatEncoding.Pcm && bps == 3)
+            finally
             {
-                for (int i = 0; i < sampleCount; i++)
-                    WritePcm24(buffer, i * 3, Math.Clamp((int)(floats[i] * 8388608f), -8388608, 8388607));
-            }
-            else if (format.Encoding == WaveFormatEncoding.Pcm && bps == 4)
-            {
-                for (int i = 0; i < sampleCount; i++)
-                {
-                    int s = (int)Math.Clamp((long)(floats[i] * 2147483648f), int.MinValue, int.MaxValue);
-                    buffer[i * 4] = (byte)(s & 0xFF);
-                    buffer[i * 4 + 1] = (byte)((s >> 8) & 0xFF);
-                    buffer[i * 4 + 2] = (byte)((s >> 16) & 0xFF);
-                    buffer[i * 4 + 3] = (byte)((s >> 24) & 0xFF);
-                }
+                ArrayPool<float>.Shared.Return(floats);
             }
         }
 
@@ -2596,11 +2665,7 @@ namespace PaDDY
                     int sample = BitConverter.ToInt32(buffer, offset);
                     long scaled = (long)Math.Round(sample * factor);
                     int clamped = (int)Math.Clamp(scaled, int.MinValue, int.MaxValue);
-                    byte[] bytes = BitConverter.GetBytes(clamped);
-                    buffer[offset] = bytes[0];
-                    buffer[offset + 1] = bytes[1];
-                    buffer[offset + 2] = bytes[2];
-                    buffer[offset + 3] = bytes[3];
+                    BitConverter.TryWriteBytes(buffer.AsSpan(offset, 4), clamped);
                 }
             }
             else if (format.Encoding == WaveFormatEncoding.IeeeFloat && format.BitsPerSample == 32)
@@ -2609,12 +2674,8 @@ namespace PaDDY
                 {
                     int offset = i * 4;
                     float f = BitConverter.ToSingle(buffer, offset);
-                    f = Math.Clamp(f * factor, -1f, 1f);
-                    byte[] fb = BitConverter.GetBytes(f);
-                    buffer[offset] = fb[0];
-                    buffer[offset + 1] = fb[1];
-                    buffer[offset + 2] = fb[2];
-                    buffer[offset + 3] = fb[3];
+                    f = float.IsFinite(f) ? Math.Clamp(f * factor, -1f, 1f) : 0f;
+                    BitConverter.TryWriteBytes(buffer.AsSpan(offset, 4), f);
                 }
             }
         }

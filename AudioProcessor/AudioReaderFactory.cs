@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using Concentus;
 using Concentus.Enums;
@@ -184,16 +185,19 @@ namespace NoIDSoftwork.AudioProcessor
         /// </summary>
         public int Read(byte[] buffer, int offset, int count)
         {
-            int written = 0;
             int bytesPerSample = (_pcm.BitsPerSample + 7) / 8;
-            int bytesPerFrame  = bytesPerSample * _pcm.ChannelCount;
+            int bytesPerFrame = bytesPerSample * _pcm.ChannelCount;
+            int targetCount = count - (count % bytesPerFrame);
+            if (targetCount <= 0) return 0;
 
-            while (written < count)
+            int written = 0;
+
+            while (written < targetCount)
             {
                 // Drain any already-decoded bytes first
                 if (_pendingOffset < _pendingEnd)
                 {
-                    int toCopy = Math.Min(count - written, _pendingEnd - _pendingOffset);
+                    int toCopy = Math.Min(targetCount - written, _pendingEnd - _pendingOffset);
                     Buffer.BlockCopy(_pendingBytes!, _pendingOffset, buffer, offset + written, toCopy);
                     _pendingOffset += toCopy;
                     written += toCopy;
@@ -204,27 +208,32 @@ namespace NoIDSoftwork.AudioProcessor
                 int framesDecoded = _flakeReader.Read(_decodeBuffer, 4096);
                 if (framesDecoded == 0) break;
 
-                _pendingBytes  = _decodeBuffer.Bytes;
+                _pendingBytes = _decodeBuffer.Bytes;
                 _pendingOffset = 0;
-                _pendingEnd    = framesDecoded * bytesPerFrame;
+                _pendingEnd = framesDecoded * bytesPerFrame;
             }
 
-            // Align to a whole frame boundary before returning
-            int aligned = written - (written % bytesPerFrame);
-            return aligned;
+            return written;
         }
 
         public void Dispose()
         {
-            _playbackReader.Dispose();
-            // FlakeReader does not implement IDisposable; nothing to dispose
+            try
+            {
+                _playbackReader.Dispose();
+            }
+            finally
+            {
+                _flakeReader.Dispose();
+            }
         }
 
         // ── Float sample provider (waveform rendering) ─────────────────────
 
-        private sealed class FlakeReaderSampleProvider : ISampleProvider
+        private sealed class FlakeReaderSampleProvider : ISampleProvider, IDisposable
         {
             private readonly FlakeReader _flakeReader;
+            private readonly bool _ownsReader;
             private AudioBuffer _buf = null!;
             private int _channels;
             private int _bytesPerSample;
@@ -232,6 +241,7 @@ namespace NoIDSoftwork.AudioProcessor
             private byte[]? _rawBytes;
             private int _bufByteOffset;
             private int _bufByteEnd;
+            private bool _disposed;
 
             /// <summary>
             /// Shared-reader constructor: wraps an existing <see cref="FlakeReader"/> at
@@ -240,6 +250,7 @@ namespace NoIDSoftwork.AudioProcessor
             public FlakeReaderSampleProvider(AudioPCMConfig pcm, FlakeReader sharedReader)
             {
                 _flakeReader = sharedReader;
+                _ownsReader = false;
                 Init(pcm);
             }
 
@@ -251,6 +262,7 @@ namespace NoIDSoftwork.AudioProcessor
             {
                 // Open an independent FlakeReader so callers don't share read position
                 _flakeReader = new FlakeReader(filePath, null);
+                _ownsReader = true;
                 Init(pcm);
             }
 
@@ -304,6 +316,16 @@ namespace NoIDSoftwork.AudioProcessor
             {
                 int s = buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16);
                 return (s & 0x800000) != 0 ? s | unchecked((int)0xFF000000) : s;
+            }
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                if (_ownsReader)
+                {
+                    _flakeReader.Dispose();
+                }
             }
         }
     }
@@ -393,11 +415,14 @@ namespace NoIDSoftwork.AudioProcessor
 
         public int Read(byte[] buffer, int offset, int count)
         {
+            int targetCount = count - (count % 2);
+            if (targetCount <= 0) return 0;
+
             int written = 0;
-            while (written < count)
+            while (written < targetCount)
             {
                 // Drain existing decode buffer first
-                while (_decodeBufCount > 0 && written < count)
+                while (_decodeBufCount > 0 && written + 1 < targetCount)
                 {
                     buffer[offset + written] = (byte)(_decodeBuf[_decodeBufOffset] & 0xFF);
                     buffer[offset + written + 1] = (byte)((_decodeBuf[_decodeBufOffset] >> 8) & 0xFF);
@@ -405,7 +430,7 @@ namespace NoIDSoftwork.AudioProcessor
                     _decodeBufOffset++;
                     _decodeBufCount--;
                 }
-                if (written >= count) break;
+                if (written >= targetCount) break;
 
                 // Decode next packet
                 if (!_readStream.HasNextPacket) break;
@@ -422,15 +447,23 @@ namespace NoIDSoftwork.AudioProcessor
 
         int ISampleProvider.Read(float[] buffer, int offset, int count)
         {
-            var pcm = new byte[count * 2];
-            int got = Read(pcm, 0, count * 2);
-            int samples = got / 2;
-            for (int i = 0; i < samples; i++)
+            int byteCount = count * 2;
+            byte[] pcm = ArrayPool<byte>.Shared.Rent(byteCount);
+            try
             {
-                short s = (short)(pcm[i * 2] | (pcm[i * 2 + 1] << 8));
-                buffer[offset + i] = s / 32768f;
+                int got = Read(pcm, 0, byteCount);
+                int samples = got / 2;
+                for (int i = 0; i < samples; i++)
+                {
+                    short s = (short)(pcm[i * 2] | (pcm[i * 2 + 1] << 8));
+                    buffer[offset + i] = s / 32768f;
+                }
+                return samples;
             }
-            return samples;
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(pcm);
+            }
         }
 
         public void Dispose()
@@ -573,13 +606,20 @@ namespace NoIDSoftwork.AudioProcessor
                 }
                 else
                 {
-                    byte[] temp = new byte[count];
-                    int bytesRead = Bass.ChannelGetData(_streamHandle, temp, count);
-                    if (bytesRead > 0)
+                    byte[] temp = ArrayPool<byte>.Shared.Rent(count);
+                    try
                     {
-                        Buffer.BlockCopy(temp, 0, buffer, offset, bytesRead);
+                        int bytesRead = Bass.ChannelGetData(_streamHandle, temp, count);
+                        if (bytesRead > 0)
+                        {
+                            Buffer.BlockCopy(temp, 0, buffer, offset, bytesRead);
+                        }
+                        return Math.Max(0, bytesRead);
                     }
-                    return Math.Max(0, bytesRead);
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(temp);
+                    }
                 }
             }
         }
@@ -597,15 +637,22 @@ namespace NoIDSoftwork.AudioProcessor
                 }
                 else
                 {
-                    float[] temp = new float[count];
-                    int bytesRead = Bass.ChannelGetData(_streamHandle, temp, bytesRequired);
-                    if (bytesRead > 0)
+                    float[] temp = ArrayPool<float>.Shared.Rent(count);
+                    try
                     {
-                        int floatsRead = bytesRead / 4;
-                        Array.Copy(temp, 0, buffer, offset, floatsRead);
-                        return floatsRead;
+                        int bytesRead = Bass.ChannelGetData(_streamHandle, temp, bytesRequired);
+                        if (bytesRead > 0)
+                        {
+                            int floatsRead = bytesRead / 4;
+                            Array.Copy(temp, 0, buffer, offset, floatsRead);
+                            return floatsRead;
+                        }
+                        return 0;
                     }
-                    return 0;
+                    finally
+                    {
+                        ArrayPool<float>.Shared.Return(temp);
+                    }
                 }
             }
         }

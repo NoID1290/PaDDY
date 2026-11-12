@@ -97,8 +97,11 @@ namespace PaDDY.Helpers
                 try
                 {
                     var settings = AppSettings.Load();
-                    settings.UiScale = _currentScale;
-                    settings.Save();
+                    if (Math.Abs(settings.UiScale - _currentScale) >= 0.001)
+                    {
+                        settings.UiScale = _currentScale;
+                        settings.Save();
+                    }
                 }
                 catch { }
             }
@@ -166,7 +169,7 @@ namespace PaDDY.Helpers
                 {
                     fe.LayoutTransform = Transform.Identity;
                 }
-                else if (fe.LayoutTransform is ScaleTransform st)
+                else if (fe.LayoutTransform is ScaleTransform st && !st.IsFrozen)
                 {
                     st.ScaleX = _currentScale;
                     st.ScaleY = _currentScale;

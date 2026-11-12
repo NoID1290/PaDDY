@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Linq;
 using Concentus;
@@ -71,7 +72,8 @@ namespace NoIDSoftwork.AudioProcessor
             {
                 // Feed 16-bit PCM at the capture rate (already downmixed to _encodeChannels)
                 var inputFmt = new WaveFormat(format.SampleRate, 16, _encodeChannels);
-                _resamplerInput = new BufferedWaveProvider(inputFmt) { DiscardOnBufferOverflow = false };
+                // ReadFully = false ensures WdlResamplingSampleProvider drains without spinning on zero-fill
+                _resamplerInput = new BufferedWaveProvider(inputFmt) { DiscardOnBufferOverflow = false, ReadFully = false };
                 _resampler = new WdlResamplingSampleProvider(_resamplerInput.ToSampleProvider(), _encodeRate);
             }
 
@@ -175,25 +177,19 @@ namespace NoIDSoftwork.AudioProcessor
             // Resample if needed, then write to Ogg/Opus encoder
             if (_needsResampling && _resamplerInput != null && _resampler != null)
             {
-                byte[] pcmBytes = new byte[inputSampleCount * 2];
-                Buffer.BlockCopy(inputSamples, 0, pcmBytes, 0, pcmBytes.Length);
-                _resamplerInput.AddSamples(pcmBytes, 0, pcmBytes.Length);
-
-                var floatBuf = new float[_encodeRate * _encodeChannels]; // up to 1 sec per drain
-                int read;
-                while ((read = _resampler.Read(floatBuf, 0, floatBuf.Length)) > 0)
+                int pcmByteCount = inputSampleCount * 2;
+                byte[] pcmBytes = ArrayPool<byte>.Shared.Rent(pcmByteCount);
+                try
                 {
-                    int alignedRead = read - (read % _encodeChannels);
-                    if (alignedRead <= 0)
-                        continue;
-
-                    var outSamples = new short[alignedRead];
-                    for (int i = 0; i < alignedRead; i++)
-                        outSamples[i] = (short)Math.Clamp((int)(floatBuf[i] * 32767f), short.MinValue, short.MaxValue);
-
-                    _oggWriter.WriteSamples(outSamples, 0, alignedRead);
-                    _samplesWritten += alignedRead / _encodeChannels;
+                    Buffer.BlockCopy(inputSamples, 0, pcmBytes, 0, pcmByteCount);
+                    _resamplerInput.AddSamples(pcmBytes, 0, pcmByteCount);
                 }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(pcmBytes);
+                }
+
+                DrainResampler();
             }
             else
             {
@@ -206,15 +202,51 @@ namespace NoIDSoftwork.AudioProcessor
             }
         }
 
+        private void DrainResampler()
+        {
+            if (_oggWriter == null || _resampler == null) return;
+
+            int floatLen = Math.Max(4096, (_encodeRate / 10) * _encodeChannels);
+            float[] floatBuf = ArrayPool<float>.Shared.Rent(floatLen);
+            short[] outSamples = ArrayPool<short>.Shared.Rent(floatLen);
+            try
+            {
+                int read;
+                while ((read = _resampler.Read(floatBuf, 0, floatLen)) > 0)
+                {
+                    int alignedRead = read - (read % _encodeChannels);
+                    if (alignedRead <= 0)
+                        break;
+
+                    for (int i = 0; i < alignedRead; i++)
+                        outSamples[i] = (short)Math.Clamp((int)(floatBuf[i] * 32767f), short.MinValue, short.MaxValue);
+
+                    _oggWriter.WriteSamples(outSamples, 0, alignedRead);
+                    _samplesWritten += alignedRead / _encodeChannels;
+                }
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(floatBuf);
+                ArrayPool<short>.Shared.Return(outSamples);
+            }
+        }
+
         public TimeSpan Finish()
         {
             if (_oggWriter == null || _format == null) return TimeSpan.Zero;
+
+            if (_needsResampling && _resampler != null)
+            {
+                DrainResampler();
+            }
 
             var duration = TimeSpan.FromSeconds(_samplesWritten / (double)_encodeRate);
             _oggWriter.Finish();
             _oggWriter = null;
             _fileStream?.Dispose();
             _fileStream = null;
+            _resamplerInput?.ClearBuffer();
             _resamplerInput = null;
             _resampler = null;
             _converter = null;

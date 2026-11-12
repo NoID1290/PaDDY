@@ -26,7 +26,7 @@ namespace NoIDSoftwork.AudioProcessor
             "opus" => new OpusRecorder(),
             "ogg" => new VorbisRecorder(),
             "flac" => new FlacRecorder(),
-            "aac" => new AacRecorder(),
+            "aac" or "m4a" => new AacRecorder(),
             _ => new WaveFileRecorder()
         };
 

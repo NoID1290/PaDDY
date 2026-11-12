@@ -31,7 +31,7 @@ public partial class EffectsWindow : Window
     // Suppresses slider-changed callbacks while loading initial values
     private bool _loading;
 
-    private static readonly System.Reflection.FieldInfo? IsModalField = typeof(Window).GetField("_isModal", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.FieldInfo? IsModalField = typeof(Window).GetField("_showingAsDialog", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
 
     private bool? _dialogResult;
     public new bool? DialogResult
@@ -588,7 +588,6 @@ public partial class EffectsWindow : Window
     private void ChromeClose_Click(object sender, RoutedEventArgs e)
     {
         DialogResult = false;
-        Close();
     }
 
     private void FadeChevron_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)

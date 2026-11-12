@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
@@ -14,13 +15,12 @@ namespace PaDDY.Services
     public sealed class LiveMicModulatorService : IDisposable
     {
         private WaveInEvent? _waveIn;
-        private BufferedWaveProvider? _inputBuffer;
         private IWavePlayer? _primaryPlayer;
         private IWavePlayer? _secondaryPlayer;
         private BufferedWaveProvider? _primaryBuffer;
         private BufferedWaveProvider? _secondaryBuffer;
         private bool _disposed;
-        private bool _isRunning;
+        private volatile bool _isRunning;
         private bool _isMuted;
         private bool _isFxEnabled = true;
         private float _gain = 1.0f;
@@ -51,12 +51,6 @@ namespace PaDDY.Services
                     DeviceNumber = Math.Max(0, inputDeviceIndex),
                     WaveFormat = waveFormat,
                     BufferMilliseconds = 20
-                };
-
-                _inputBuffer = new BufferedWaveProvider(waveFormat)
-                {
-                    DiscardOnBufferOverflow = true,
-                    ReadFully = true
                 };
 
                 _primaryBuffer = new BufferedWaveProvider(waveFormat)
@@ -97,55 +91,68 @@ namespace PaDDY.Services
                 return;
 
             int sampleCount = e.BytesRecorded / 2;
-            float[] sampleBuffer = new float[sampleCount];
+            if (sampleCount <= 0)
+                return;
 
-            // Convert 16-bit PCM byte array to float sample array
-            float maxAbs = 0f;
-            for (int i = 0; i < sampleCount; i++)
+            int byteCount = sampleCount * 2;
+            float[] sampleBuffer = ArrayPool<float>.Shared.Rent(sampleCount);
+            byte[] outputBytes = ArrayPool<byte>.Shared.Rent(byteCount);
+            try
             {
-                short sample16 = (short)(e.Buffer[i * 2] | (e.Buffer[i * 2 + 1] << 8));
-                float f = sample16 / 32768.0f;
-                maxAbs = Math.Max(maxAbs, Math.Abs(f));
-                sampleBuffer[i] = f;
-            }
-
-            float effectivePeak = _isMuted ? 0f : Math.Min(1.0f, maxAbs * _gain);
-            PeakLevel = effectivePeak;
-            PeakLevelUpdated?.Invoke(this, effectivePeak);
-
-            if (_isMuted)
-            {
-                Array.Clear(sampleBuffer, 0, sampleBuffer.Length);
-            }
-            else
-            {
-                // Apply volume gain staging
-                if (Math.Abs(_gain - 1.0f) > 0.001f)
+                // Convert 16-bit PCM byte array to float sample array
+                float maxAbs = 0f;
+                for (int i = 0; i < sampleCount; i++)
                 {
-                    for (int i = 0; i < sampleBuffer.Length; i++)
+                    short sample16 = (short)(e.Buffer[i * 2] | (e.Buffer[i * 2 + 1] << 8));
+                    float f = sample16 / 32768.0f;
+                    maxAbs = Math.Max(maxAbs, Math.Abs(f));
+                    sampleBuffer[i] = f;
+                }
+
+                float gain = _gain;
+                bool isMuted = _isMuted;
+                float effectivePeak = isMuted ? 0f : Math.Min(1.0f, maxAbs * gain);
+                PeakLevel = effectivePeak;
+                PeakLevelUpdated?.Invoke(this, effectivePeak);
+
+                if (isMuted)
+                {
+                    Array.Clear(sampleBuffer, 0, sampleCount);
+                }
+                else
+                {
+                    // Apply volume gain staging
+                    if (Math.Abs(gain - 1.0f) > 0.001f)
                     {
-                        sampleBuffer[i] = Math.Clamp(sampleBuffer[i] * _gain, -1.0f, 1.0f);
+                        for (int i = 0; i < sampleCount; i++)
+                        {
+                            sampleBuffer[i] = Math.Clamp(sampleBuffer[i] * gain, -1.0f, 1.0f);
+                        }
+                    }
+
+                    // Apply real-time live FX (pitch shift, reverb, distortion, noise gate, EQ)
+                    if (_isFxEnabled && EffectChain != null)
+                    {
+                        EffectChain.ProcessBuffer(sampleBuffer, 0, sampleCount, 1, 48000);
                     }
                 }
 
-                // Apply real-time live FX (pitch shift, reverb, distortion, noise gate, EQ)
-                if (_isFxEnabled && EffectChain != null)
+                // Convert float back to 16-bit PCM bytes
+                for (int i = 0; i < sampleCount; i++)
                 {
-                    EffectChain.ProcessBuffer(sampleBuffer, 0, sampleBuffer.Length, 1, 48000);
+                    short sample16 = (short)(Math.Clamp(sampleBuffer[i], -1.0f, 1.0f) * 32767.0f);
+                    outputBytes[i * 2] = (byte)(sample16 & 0xFF);
+                    outputBytes[i * 2 + 1] = (byte)((sample16 >> 8) & 0xFF);
                 }
-            }
 
-            // Convert float back to 16-bit PCM bytes
-            byte[] outputBytes = new byte[sampleCount * 2];
-            for (int i = 0; i < sampleCount; i++)
+                _primaryBuffer?.AddSamples(outputBytes, 0, byteCount);
+                _secondaryBuffer?.AddSamples(outputBytes, 0, byteCount);
+            }
+            finally
             {
-                short sample16 = (short)(Math.Clamp(sampleBuffer[i], -1.0f, 1.0f) * 32767.0f);
-                outputBytes[i * 2] = (byte)(sample16 & 0xFF);
-                outputBytes[i * 2 + 1] = (byte)((sample16 >> 8) & 0xFF);
+                ArrayPool<float>.Shared.Return(sampleBuffer);
+                ArrayPool<byte>.Shared.Return(outputBytes);
             }
-
-            _primaryBuffer?.AddSamples(outputBytes, 0, outputBytes.Length);
-            _secondaryBuffer?.AddSamples(outputBytes, 0, outputBytes.Length);
         }
 
         public void Stop()
@@ -176,7 +183,7 @@ namespace PaDDY.Services
 
             _primaryBuffer = null;
             _secondaryBuffer = null;
-            _inputBuffer = null;
+            PeakLevel = 0f;
         }
 
         public void Dispose()

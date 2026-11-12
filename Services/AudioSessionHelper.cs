@@ -31,35 +31,39 @@ namespace PaDDY.Services
 
             foreach (var device in devices)
             {
-                try
+                using (device)
                 {
-                    var sessionManager = device.AudioSessionManager;
-                    if (sessionManager?.Sessions == null) continue;
-
-                    for (int i = 0; i < sessionManager.Sessions.Count; i++)
+                    try
                     {
-                        var session = sessionManager.Sessions[i];
-                        uint pid = (uint)session.GetProcessID;
-                        if (pid == 0) continue; // system session
-                        if (result.ContainsKey(pid)) continue;
+                        var sessionManager = device.AudioSessionManager;
+                        var sessions = sessionManager?.Sessions;
+                        if (sessions == null) continue;
 
-                        try
+                        for (int i = 0; i < sessions.Count; i++)
                         {
-                            var proc = Process.GetProcessById((int)pid);
-                            string name = !string.IsNullOrEmpty(proc.MainWindowTitle)
-                                ? $"{proc.ProcessName} — {proc.MainWindowTitle}"
-                                : proc.ProcessName;
-                            result[pid] = name;
-                        }
-                        catch
-                        {
-                            // Process may have exited
+                            using var session = sessions[i];
+                            uint pid = (uint)session.GetProcessID;
+                            if (pid == 0) continue; // system session
+                            if (result.ContainsKey(pid)) continue;
+
+                            try
+                            {
+                                using var proc = Process.GetProcessById((int)pid);
+                                string name = !string.IsNullOrEmpty(proc.MainWindowTitle)
+                                    ? $"{proc.ProcessName} — {proc.MainWindowTitle}"
+                                    : proc.ProcessName;
+                                result[pid] = name;
+                            }
+                            catch
+                            {
+                                // Process may have exited
+                            }
                         }
                     }
-                }
-                catch
-                {
-                    // Some devices may not support session enumeration
+                    catch
+                    {
+                        // Some devices may not support session enumeration
+                    }
                 }
             }
 

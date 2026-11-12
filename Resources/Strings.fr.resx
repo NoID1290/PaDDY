@@ -179,6 +179,8 @@
   <data name="SpeechGroup" xml:space="preserve"><value>TRANSCRIPTION VOCALE IA</value></data>
   <data name="AutoRenameSpeechLabel" xml:space="preserve"><value>Nommage automatique via transcription</value></data>
   <data name="AutoRenameSpeechDesc" xml:space="preserve"><value>Traite l'audio vocal avec Whisper AI pour nommer les fichiers selon le contenu parlé.</value></data>
+  <data name="CancelRecordingIfNoVoiceLabel" xml:space="preserve"><value>Détecteur vocal uniquement (Whisper)</value></data>
+  <data name="CancelRecordingIfNoVoiceDesc" xml:space="preserve"><value>Annule et supprime les nouveaux enregistrements si aucune voix ou parole n'est détectée par Whisper AI.</value></data>
   <data name="WhisperModelLabel" xml:space="preserve"><value>Taille du modèle Whisper</value></data>
   <data name="WhisperModelDesc" xml:space="preserve"><value>Sélectionnez le modèle de reconnaissance vocale. Les modèles plus grands sont plus précis mais utilisent plus de ressources.</value></data>
   <data name="WhisperLangLabel" xml:space="preserve"><value>Langue de transcription</value></data>

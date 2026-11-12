@@ -11,10 +11,12 @@ namespace PaDDY.Services;
 
 public class TcpIpcServer : IDisposable
 {
+    private sealed record ClientConnection(TcpClient Client, NetworkStream Stream, SemaphoreSlim SendLock);
+
     private readonly int _port;
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
-    private readonly ConcurrentDictionary<Guid, TcpClient> _clients = new();
+    private readonly ConcurrentDictionary<Guid, ClientConnection> _clients = new();
 
     public event EventHandler<string>? MessageReceived;
     public event EventHandler<int>? ConnectionCountChanged;
@@ -42,28 +44,42 @@ public class TcpIpcServer : IDisposable
         _listener?.Stop();
         _listener = null;
 
-        foreach (var client in _clients.Values)
+        foreach (var kvp in _clients)
         {
-            try { client.Close(); } catch { }
+            if (_clients.TryRemove(kvp.Key, out var conn))
+            {
+                try { conn.Client.Close(); } catch { }
+                conn.SendLock.Dispose();
+            }
         }
-        _clients.Clear();
     }
 
     public async Task BroadcastAsync(string jsonMessage)
     {
         var buffer = Encoding.UTF8.GetBytes(jsonMessage + "\n");
-        foreach (var client in _clients.Values)
+        foreach (var kvp in _clients)
         {
-            if (!client.Connected) continue;
+            var conn = kvp.Value;
+            if (!conn.Client.Connected) continue;
+            bool lockAcquired = false;
             try
             {
-                var stream = client.GetStream();
-                await stream.WriteAsync(buffer, 0, buffer.Length);
-                await stream.FlushAsync();
+                await conn.SendLock.WaitAsync();
+                lockAcquired = true;
+                if (!conn.Client.Connected) continue;
+                await conn.Stream.WriteAsync(buffer, 0, buffer.Length);
+                await conn.Stream.FlushAsync();
             }
             catch
             {
-                // Client probably disconnected, it will be cleaned up in the read loop
+                // Client probably disconnected or disposed, cleaned up in read loop / Stop
+            }
+            finally
+            {
+                if (lockAcquired)
+                {
+                    try { conn.SendLock.Release(); } catch { }
+                }
             }
         }
     }
@@ -76,26 +92,31 @@ public class TcpIpcServer : IDisposable
             {
                 var client = await _listener!.AcceptTcpClientAsync(ct);
                 var id = Guid.NewGuid();
-                if (_clients.TryAdd(id, client))
+                var conn = new ClientConnection(client, client.GetStream(), new SemaphoreSlim(1, 1));
+                if (_clients.TryAdd(id, conn))
                 {
                     ConnectionCountChanged?.Invoke(this, _clients.Count);
+                    _ = Task.Run(() => HandleClientAsync(id, conn, ct), ct);
                 }
-
-                _ = Task.Run(() => HandleClientAsync(id, client, ct), ct);
+                else
+                {
+                    conn.SendLock.Dispose();
+                    try { client.Close(); } catch { }
+                }
             }
         }
         catch (OperationCanceledException) { }
         catch (SocketException) { }
     }
 
-    private async Task HandleClientAsync(Guid id, TcpClient client, CancellationToken ct)
+    private async Task HandleClientAsync(Guid id, ClientConnection conn, CancellationToken ct)
     {
         try
         {
-            using var stream = client.GetStream();
+            using var stream = conn.Stream;
             using var reader = new StreamReader(stream, Encoding.UTF8);
 
-            while (!ct.IsCancellationRequested && client.Connected)
+            while (!ct.IsCancellationRequested && conn.Client.Connected)
             {
                 var line = await reader.ReadLineAsync(ct);
                 if (line == null) break; // Disconnected
@@ -116,7 +137,8 @@ public class TcpIpcServer : IDisposable
             {
                 ConnectionCountChanged?.Invoke(this, _clients.Count);
             }
-            try { client.Close(); } catch { }
+            try { conn.Client.Close(); } catch { }
+            conn.SendLock.Dispose();
         }
     }
 

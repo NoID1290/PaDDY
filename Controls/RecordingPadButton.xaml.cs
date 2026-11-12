@@ -265,25 +265,18 @@ namespace PaDDY.Controls
         public event Action<string, bool>? RecordingCopied;
         /// <summary>Fired when the user changes the pad color; args are (entry, newHexColor).</summary>
         public event Action<RecordingEntry, string>? PadColorChanged;
+        private bool _eventsAttached;
+
         public RecordingPadButton()
         {
             InitializeComponent();
 
-            // Re-apply custom colors if the global theme is modified/re-evaluated.
-            ThemeManager.ThemeChanged += () =>
-            {
-                if (Entry != null)
-                {
-                    ApplyPadColor(Entry.PadColor);
-                }
-            };
-
-            // Global pad state listener for cross-window and favorites/main synchronization
-            GlobalPadPlaybackStateChanged += OnGlobalPadStateChanged;
-            Unloaded += (_, _) => GlobalPadPlaybackStateChanged -= OnGlobalPadStateChanged;
+            AttachGlobalEvents();
+            Unloaded += (_, _) => DetachGlobalEvents();
 
             Loaded += (_, _) =>
             {
+                AttachGlobalEvents();
                 if (Entry != null && IsRecordingPlaying(Entry.RecordingId) && !_isPlaying)
                 {
                     StartVisualSlaveTimer();
@@ -773,11 +766,16 @@ namespace PaDDY.Controls
                     PlaybackRmsChanged?.Invoke(l, r);
                     BroadcastGlobalRms();
                 };
-                _player = AudioOutputDeviceResolver.CreatePlayer(OutputDeviceIndex, 100);
-                _player.Init(_meterProvider.ToWaveProvider16());
-                _player.Volume = 1.0f;
-                _player.PlaybackStopped += (_, _) => Dispatcher.Invoke(StopPlayback);
-                _player.Play();
+                var player = AudioOutputDeviceResolver.CreatePlayer(OutputDeviceIndex, 100);
+                _player = player;
+                player.Init(_meterProvider.ToWaveProvider16());
+                player.Volume = 1.0f;
+                player.PlaybackStopped += (_, _) => Dispatcher.BeginInvoke(() =>
+                {
+                    if (ReferenceEquals(_player, player))
+                        StopPlayback();
+                });
+                player.Play();
 
                 // Start the countdown timer using the main reader
                 StartCountdownTimer(_reader);
@@ -847,11 +845,16 @@ namespace PaDDY.Controls
                     ListenPlaybackRmsChanged?.Invoke(l, r);
                     BroadcastGlobalRms();
                 };
-                _listenPlayer = AudioOutputDeviceResolver.CreatePlayer(ListenDeviceIndex, 120);
-                _listenPlayer.Init(_listenMeterProvider.ToWaveProvider16());
-                _listenPlayer.Volume = 1.0f;
-                _listenPlayer.PlaybackStopped += (_, _) => Dispatcher.Invoke(StopPlayback);
-                _listenPlayer.Play();
+                var listenPlayer = AudioOutputDeviceResolver.CreatePlayer(ListenDeviceIndex, 120);
+                _listenPlayer = listenPlayer;
+                listenPlayer.Init(_listenMeterProvider.ToWaveProvider16());
+                listenPlayer.Volume = 1.0f;
+                listenPlayer.PlaybackStopped += (_, _) => Dispatcher.BeginInvoke(() =>
+                {
+                    if (ReferenceEquals(_listenPlayer, listenPlayer))
+                        StopPlayback();
+                });
+                listenPlayer.Play();
 
                 // Start the countdown timer using the listen reader
                 StartCountdownTimer(_listenReader);
@@ -946,7 +949,7 @@ namespace PaDDY.Controls
                         try
                         {
                             var c = (Color)System.Windows.Media.ColorConverter.ConvertFromString(Entry.PadColor);
-                            TileBorder.BorderBrush = new SolidColorBrush(c);
+                            TileBorder.BorderBrush = CreateFrozenBrush(c);
                         }
                         catch
                         {
@@ -959,6 +962,16 @@ namespace PaDDY.Controls
                     }
                 }
             }
+        }
+
+        private static readonly SolidColorBrush LightSubtleBrush = CreateFrozenBrush(Color.FromRgb(0xBB, 0xCC, 0xEE));
+        private static readonly SolidColorBrush DarkSubtleBrush = CreateFrozenBrush(Color.FromRgb(0x44, 0x44, 0x55));
+
+        private static SolidColorBrush CreateFrozenBrush(Color color)
+        {
+            var brush = new SolidColorBrush(color);
+            brush.Freeze();
+            return brush;
         }
 
         public void ApplyPadColor(string? hexColor)
@@ -994,14 +1007,14 @@ namespace PaDDY.Controls
 
                     // Darken background slightly for rich tone & high text readability
                     var bg = Color.FromArgb(0xEE, (byte)(baseColor.R * 0.45), (byte)(baseColor.G * 0.45), (byte)(baseColor.B * 0.45));
-                    TileBorder.Background = new SolidColorBrush(bg);
+                    TileBorder.Background = CreateFrozenBrush(bg);
 
                     if (!_isPlaying)
                     {
                         if (_isFavorite)
                             TileBorder.SetResourceReference(System.Windows.Controls.Border.BorderBrushProperty, "AccentAmberBrush");
                         else
-                            TileBorder.BorderBrush = new SolidColorBrush(baseColor);
+                            TileBorder.BorderBrush = CreateFrozenBrush(baseColor);
                     }
 
                     // Calculate perceived brightness of the resulting background color (YIQ formula)
@@ -1009,9 +1022,7 @@ namespace PaDDY.Controls
 
                     // If background is dark, force light text colors for perfect readability
                     System.Windows.Media.Brush textBrush = brightness < 128 ? System.Windows.Media.Brushes.White : System.Windows.Media.Brushes.Black;
-                    System.Windows.Media.Brush subtleBrush = brightness < 128
-                        ? new SolidColorBrush(Color.FromRgb(0xBB, 0xCC, 0xEE))
-                        : new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x55));
+                    System.Windows.Media.Brush subtleBrush = brightness < 128 ? LightSubtleBrush : DarkSubtleBrush;
 
                     NameLabel.Foreground = textBrush;
                     DurationLabel.Foreground = subtleBrush;
@@ -1200,6 +1211,30 @@ namespace PaDDY.Controls
             File.Copy(Entry.FilePath, dlg.FileName, overwrite: true);
         }
 
+        private void AttachGlobalEvents()
+        {
+            if (_eventsAttached) return;
+            _eventsAttached = true;
+            ThemeManager.ThemeChanged += OnThemeChanged;
+            GlobalPadPlaybackStateChanged += OnGlobalPadStateChanged;
+        }
+
+        private void DetachGlobalEvents()
+        {
+            if (!_eventsAttached) return;
+            _eventsAttached = false;
+            ThemeManager.ThemeChanged -= OnThemeChanged;
+            GlobalPadPlaybackStateChanged -= OnGlobalPadStateChanged;
+        }
+
+        private void OnThemeChanged()
+        {
+            if (Entry != null)
+            {
+                ApplyPadColor(Entry.PadColor);
+            }
+        }
+
         private void OnPadMouseRightButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
         {
             if (Entry == null) return;
@@ -1213,14 +1248,31 @@ namespace PaDDY.Controls
             EnsureMaterialized();
             if (Entry == null || !File.Exists(Entry.FilePath)) return;
 
+            StopPlayback();
             try
             {
                 double measuredLufs = LoudnessNormalizer.MeasureIntegratedLoudness(Entry.FilePath);
+                bool isWav = string.Equals(Entry.Codec, "wav", StringComparison.OrdinalIgnoreCase)
+                             || string.Equals(Path.GetExtension(Entry.FilePath), ".wav", StringComparison.OrdinalIgnoreCase);
+                if (!isWav)
+                {
+                    Entry.LufsValue = measuredLufs;
+                    if (Store != null && !string.IsNullOrEmpty(Entry.RecordingId))
+                        Store.UpdateLufs(Entry.RecordingId, measuredLufs);
+                    System.Windows.MessageBox.Show($"Measured Loudness: {measuredLufs:F1} LUFS\n\nIn-place loudness normalization is supported for WAV clips.", "LUFS Loudness Measurement", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+                    return;
+                }
+
                 bool success = LoudnessNormalizer.NormalizeWavFile(Entry.FilePath, Entry.FilePath, -14.0);
                 if (success)
                 {
                     double newLufs = LoudnessNormalizer.MeasureIntegratedLoudness(Entry.FilePath);
                     Entry.LufsValue = newLufs;
+                    if (Store != null && !string.IsNullOrEmpty(Entry.RecordingId))
+                    {
+                        Store.UpdateAudioData(Entry.RecordingId, File.ReadAllBytes(Entry.FilePath));
+                        Store.UpdateLufs(Entry.RecordingId, newLufs);
+                    }
                     System.Windows.MessageBox.Show($"Pad normalized successfully!\nOriginal Loudness: {measuredLufs:F1} LUFS\nNormalized Loudness: {newLufs:F1} LUFS", "LUFS Loudness Normalization", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
                 }
             }
@@ -1244,6 +1296,8 @@ namespace PaDDY.Controls
                     string tags = SpeechRecognitionService.ExtractTags(text);
                     Entry.Transcription = text;
                     Entry.Tags = tags;
+                    if (Store != null && !string.IsNullOrEmpty(Entry.RecordingId))
+                        Store.UpdateTranscription(Entry.RecordingId, text, tags);
                     ToolTip = $"{Entry.FileName}\n\n🤖 Transcription: \"{text}\"\n🏷️ Tags: {tags}";
                     System.Windows.MessageBox.Show($"Transcription: \"{text}\"\nGenerated Tags: {tags}", "Speech Transcription", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
                 }

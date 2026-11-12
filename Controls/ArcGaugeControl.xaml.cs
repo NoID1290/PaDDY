@@ -93,6 +93,8 @@ namespace PaDDY.Controls
 
         private Action? _themeUnsubscribe;
 
+        private Geometry? _cachedTrackGeometry;
+
         public ArcGaugeControl()
         {
             InitializeComponent();
@@ -100,6 +102,7 @@ namespace PaDDY.Controls
             {
                 UpdateThemeGlow();
                 UpdateVisuals();
+                _themeUnsubscribe?.Invoke();
                 Helpers.ThemeManager.ThemeChanged += OnThemeChanged;
                 _themeUnsubscribe = () => Helpers.ThemeManager.ThemeChanged -= OnThemeChanged;
             };
@@ -158,7 +161,8 @@ namespace PaDDY.Controls
             double radius = 70.0;
             Point center = new Point(85.0, 85.0);
 
-            TrackArc.Data = CreateArcGeometry(center, radius, StartAngle, EndAngle);
+            _cachedTrackGeometry ??= CreateArcGeometry(center, radius, StartAngle, EndAngle);
+            TrackArc.Data = _cachedTrackGeometry;
             ValueArc.Data = CreateArcGeometry(center, radius, StartAngle, currentAngle);
 
             if (TitleText != null) TitleText.Text = Title;
@@ -228,6 +232,7 @@ namespace PaDDY.Controls
             });
 
             geom.Figures.Add(fig);
+            geom.Freeze();
             return geom;
         }
 
