@@ -301,6 +301,36 @@ namespace PaDDY
             RecordingPadButton.GlobalListenPlaybackRmsChanged += UpdatePadMonitorMeter;
             _liveMicModulator.PeakLevelUpdated += OnLiveMicPeakLevelUpdated;
             _hotkeyService.HotkeyPressed += OnBufferHotkeyPressed;
+            Services.CudaManager.CudaRuntimeBlocked += OnCudaRuntimeBlocked;
+        }
+
+        private bool _notifiedCudaBlocked;
+        private void OnCudaRuntimeBlocked(string reason, bool blockedByPolicy)
+        {
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_settings.UseCudaForSpeech)
+                {
+                    _settings.UseCudaForSpeech = false;
+                    _settings.Save();
+                }
+
+                WhisperARTTStatus();
+                SetStatus(
+                    blockedByPolicy
+                        ? "CUDA blocked by Windows Smart App Control — switched to CPU"
+                        : "CUDA runtime unavailable — switched to CPU",
+                    "#FFFFC107");
+
+                if (!_notifiedCudaBlocked)
+                {
+                    _notifiedCudaBlocked = true;
+                    string message = blockedByPolicy
+                        ? LocalizationManager.Instance["CudaBlockedByPolicyPrompt"]
+                        : $"Whisper CUDA runtime could not load and has been switched to CPU.\n\n{reason}";
+                    System.Windows.MessageBox.Show(this, message, "PaDDY — CUDA Fallback", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }));
         }
 
         private void RestoreWindowPlacement()
@@ -4133,6 +4163,7 @@ namespace PaDDY
             _captureService.RecordingStateChanged -= OnRecordingStateChanged;
             _captureService.CodecCompatibilityWarning -= OnCodecCompatibilityWarning;
             _hotkeyService.HotkeyPressed -= OnBufferHotkeyPressed;
+            Services.CudaManager.CudaRuntimeBlocked -= OnCudaRuntimeBlocked;
 
             _liveMicModulator.Dispose();
             _trayIcon?.Dispose();

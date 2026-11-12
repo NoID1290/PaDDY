@@ -1196,7 +1196,8 @@ namespace PaDDY
 
             bool nvidiaDetected = await Helpers.GpuHelper.IsNvidiaGpuAvailableAsync();
             bool cudaInstalled = await Task.Run(PaDDY.Services.CudaManager.IsCudaPackInstalled);
-            bool cudaRuntimeOk = nvidiaDetected && cudaInstalled && await Helpers.GpuHelper.IsCudaRuntimeAvailableAsync();
+            bool cudaRuntimeBlocked = cudaInstalled && PaDDY.Services.CudaManager.IsCudaRuntimeBlocked;
+            bool cudaRuntimeOk = nvidiaDetected && cudaInstalled && !cudaRuntimeBlocked && await Helpers.GpuHelper.IsCudaRuntimeAvailableAsync();
 
             if (_isClosed) return;
 
@@ -1219,6 +1220,20 @@ namespace PaDDY
                     System.Windows.Media.Color.FromRgb(0x60, 0x60, 0x90));
                 DownloadCudaBtn.Visibility = Visibility.Collapsed;
                 RemoveCudaBtn.Visibility = Visibility.Collapsed;
+            }
+            else if (cudaInstalled && cudaRuntimeBlocked)
+            {
+                UseCudaCheck.IsEnabled = false;
+                UseCudaCheck.IsChecked = false;
+                _pendingUseCudaForSpeech = false;
+                string key = PaDDY.Services.CudaManager.IsCudaBlockedByPolicy
+                    ? "CudaBlockedByPolicyStatus"
+                    : "CudaNotAvailable";
+                CudaStatusText.Text = LocalizationManager.Instance[key];
+                CudaStatusText.Foreground = CreateFrozenBrush(
+                    System.Windows.Media.Color.FromRgb(0xC0, 0x60, 0x50));
+                DownloadCudaBtn.Visibility = Visibility.Collapsed;
+                RemoveCudaBtn.Visibility = Visibility.Visible;
             }
             else if (cudaInstalled && cudaRuntimeOk)
             {
@@ -1314,14 +1329,30 @@ namespace PaDDY
 
                 UseCudaCheck.IsEnabled = false;
                 bool runtimeOk = await Helpers.GpuHelper.IsCudaRuntimeAvailableAsync();
+                bool backendOk = false;
+                bool blockedByPolicy = false;
+                if (runtimeOk)
+                {
+                    backendOk = await Task.Run(() =>
+                    {
+                        bool ok = PaDDY.Services.CudaManager.TryPrepareCudaRuntime(out _, out blockedByPolicy);
+                        return ok;
+                    });
+                }
                 if (_isClosed) return;
 
-                if (!runtimeOk)
+                if (!runtimeOk || !backendOk)
                 {
                     _pendingUseCudaForSpeech = false;
                     UseCudaCheck.IsChecked = false;
+                    string msg = (!runtimeOk)
+                        ? "CUDA runtime could not be initialized on this GPU/driver. Please verify your NVIDIA driver supports CUDA 13."
+                        : (blockedByPolicy
+                            ? LocalizationManager.Instance["CudaBlockedByPolicyPrompt"]
+                            : (PaDDY.Services.CudaManager.CudaRuntimeFailureMessage ?? "CUDA Whisper runtime could not be loaded."));
                     System.Windows.MessageBox.Show(
-                        "CUDA runtime could not be initialized on this GPU/driver. Please verify your NVIDIA driver supports CUDA 13.",
+                        this,
+                        msg,
                         "PaDDY",
                         MessageBoxButton.OK,
                         MessageBoxImage.Warning);
@@ -1362,12 +1393,28 @@ namespace PaDDY
                 Helpers.GpuHelper.InvalidateCudaCache();
 
                 bool runtimeOk = await Helpers.GpuHelper.IsCudaRuntimeAvailableAsync();
-                _pendingUseCudaForSpeech = runtimeOk;
-
-                if (!runtimeOk && !_isClosed)
+                bool backendOk = false;
+                bool blockedByPolicy = false;
+                if (runtimeOk)
                 {
+                    backendOk = await Task.Run(() =>
+                    {
+                        bool ok = PaDDY.Services.CudaManager.TryPrepareCudaRuntime(out _, out blockedByPolicy);
+                        return ok;
+                    });
+                }
+                _pendingUseCudaForSpeech = runtimeOk && backendOk;
+
+                if ((!runtimeOk || !backendOk) && !_isClosed)
+                {
+                    string msg = (!runtimeOk)
+                        ? "CUDA Acceleration Pack was downloaded, but the CUDA 13 runtime could not initialize on your current NVIDIA driver. Please update your NVIDIA driver and try again."
+                        : (blockedByPolicy
+                            ? LocalizationManager.Instance["CudaBlockedByPolicyPrompt"]
+                            : (PaDDY.Services.CudaManager.CudaRuntimeFailureMessage ?? "CUDA Acceleration Pack was downloaded, but its native backend could not be loaded."));
                     System.Windows.MessageBox.Show(
-                        "CUDA Acceleration Pack was downloaded, but the CUDA 13 runtime could not initialize on your current NVIDIA driver. Please update your NVIDIA driver and try again.",
+                        this,
+                        msg,
                         "PaDDY",
                         MessageBoxButton.OK,
                         MessageBoxImage.Warning);

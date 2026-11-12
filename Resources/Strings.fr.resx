@@ -194,6 +194,8 @@
   <data name="CudaNotAvailable" xml:space="preserve"><value>Aucun GPU NVIDIA détecté — accélération CUDA non disponible.</value></data>
   <data name="ConfirmDeleteCudaTitle" xml:space="preserve"><value>Supprimer le pack CUDA</value></data>
   <data name="ConfirmDeleteCudaPrompt" xml:space="preserve"><value>Êtes-vous sûr de vouloir supprimer le pack d'accélération CUDA ? Cela libérera environ 670 Mo d'espace disque. La reconnaissance vocale basculera sur le processeur (CPU).</value></data>
+  <data name="CudaBlockedByPolicyStatus" xml:space="preserve"><value>DLL CUDA bloquée par le contrôle intelligent des applications Windows (0xc0e90002) — mode CPU utilisé.</value></data>
+  <data name="CudaBlockedByPolicyPrompt" xml:space="preserve"><value>Le contrôle intelligent des applications Windows a bloqué le chargement de la bibliothèque Whisper CUDA non signée (ggml-cuda-whisper.dll, erreur 0xc0e90002).&#x0a;&#x0a;L'accélération GPU CUDA ne peut pas s'exécuter sous cette stratégie de sécurité Windows. La reconnaissance vocale a basculé automatiquement sur le processeur (CPU).</value></data>
 
   <!-- Settings Audio Devices -->
   <data name="AudioDevicesHeader" xml:space="preserve"><value>Paramètres de lecture</value></data>

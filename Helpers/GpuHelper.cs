@@ -78,10 +78,11 @@ namespace PaDDY.Helpers
             if (!IsNvidiaGpuAvailable)
                 return false;
 
-            if (!Services.CudaManager.IsCudaPackInstalled())
+            if (!Services.CudaManager.IsCudaPackInstalled() || Services.CudaManager.IsCudaRuntimeBlocked)
                 return false;
 
             IntPtr cudartHandle = IntPtr.Zero;
+            using var errorSuppression = Services.CudaManager.SuppressThreadCriticalErrorDialogs();
             try
             {
                 Services.CudaManager.InitializeCudaRuntimeEnvironment();

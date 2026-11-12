@@ -125,6 +125,7 @@ public partial class App : WpfApplication
             return;
         }
         base.OnStartup(e);
+        Services.CudaManager.SuppressProcessCriticalErrorDialogs();
 
         // Check if the app was launched by opening a .PADBACK file (file association).
         // The OS passes the file path as the first (non-flag) argument.

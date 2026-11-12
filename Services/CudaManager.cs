@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,6 +20,55 @@ namespace PaDDY.Services
     /// </summary>
     public static class CudaManager
     {
+        private const uint SEM_FAILCRITICALERRORS = 0x0001;
+        private const uint SEM_NOOPENFILEERRORBOX = 0x8000;
+        private const uint LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x00000100;
+        private const uint LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x00001000;
+
+        [DllImport("kernel32.dll", SetLastError = false)]
+        private static extern uint SetErrorMode(uint uMode);
+
+        [DllImport("kernel32.dll", SetLastError = false)]
+        private static extern bool SetThreadErrorMode(uint dwNewMode, out uint lpOldMode);
+
+        [DllImport("kernel32.dll", EntryPoint = "LoadLibraryExW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
+
+        private sealed class ThreadErrorModeScope : IDisposable
+        {
+            private readonly bool _changed;
+            private readonly uint _previousMode;
+
+            public ThreadErrorModeScope()
+            {
+                _changed = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, out _previousMode);
+            }
+
+            public void Dispose()
+            {
+                if (_changed)
+                    SetThreadErrorMode(_previousMode, out _);
+            }
+        }
+
+        /// <summary>
+        /// Suppresses OS system-modal "Bad Image" dialogs process-wide so blocked or invalid optional native libraries fail via Win32 error codes.
+        /// </summary>
+        public static void SuppressProcessCriticalErrorDialogs()
+        {
+            try
+            {
+                uint current = SetErrorMode(0);
+                SetErrorMode(current | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Temporarily sets thread error mode to suppress OS critical-error modal boxes during native library probing.
+        /// </summary>
+        public static IDisposable SuppressThreadCriticalErrorDialogs() => new ThreadErrorModeScope();
+
         // ── Constants & URLs ───────────────────────────────────────────────────
         private const string CublasArchiveName = "libcublas-windows-x86_64-13.0.0.19-archive";
         private const string CudartArchiveName = "cuda_cudart-windows-x86_64-13.0.48-archive";
@@ -55,11 +106,18 @@ namespace PaDDY.Services
         public static bool IsDownloading { get; private set; }
         public static double ActiveDownloadPercent { get; private set; } = -1;
         public static string ActiveStatusText { get; private set; } = string.Empty;
+        public static bool IsCudaRuntimeBlocked { get; private set; }
+        public static bool IsCudaBlockedByPolicy { get; private set; }
+        public static string? CudaRuntimeFailureMessage { get; private set; }
+        public static bool IsCudaUsableInSession => IsCudaPackInstalled() && !IsCudaRuntimeBlocked;
+
         public static event Action<double, string>? DownloadProgressUpdated;
+        public static event Action<string, bool>? CudaRuntimeBlocked;
 
         private static readonly object _stateLock = new object();
         private static CancellationTokenSource? _activeDownloadCts;
         private static bool _dllDirectoriesConfigured;
+        private static bool _cudaBackendVerified;
 
         /// <summary>
         /// Checks if all necessary CUDA binaries are installed and non-empty (either in AppData or bundled).
@@ -140,19 +198,70 @@ namespace PaDDY.Services
 
                 if (!deleted) return false;
 
-                try
-                {
-                    string expectedLibPath = Path.Combine(CudaBaseDir, "whisper.dll");
-                    if (string.Equals(RuntimeOptions.LibraryPath, expectedLibPath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        RuntimeOptions.LibraryPath = null;
-                    }
-                }
-                catch { }
-
-                RemoveProcessPathDirectories(CudaWinX64Dir, CudaBaseDir);
-                _dllDirectoriesConfigured = false;
+                ResetCudaRuntimeEnvironmentLocked();
+                ClearRuntimeFailureStateLocked();
                 return true;
+            }
+        }
+
+        private static void ClearRuntimeFailureStateLocked()
+        {
+            IsCudaRuntimeBlocked = false;
+            IsCudaBlockedByPolicy = false;
+            CudaRuntimeFailureMessage = null;
+            _cudaBackendVerified = false;
+        }
+
+        private static void ResetCudaRuntimeEnvironmentLocked()
+        {
+            try
+            {
+                string expectedLibPath = Path.Combine(CudaBaseDir, "whisper.dll");
+                if (string.Equals(RuntimeOptions.LibraryPath, expectedLibPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    RuntimeOptions.LibraryPath = null;
+                }
+            }
+            catch { }
+
+            RemoveProcessPathDirectories(CudaWinX64Dir, CudaBaseDir);
+            _dllDirectoriesConfigured = false;
+        }
+
+        /// <summary>
+        /// Clears CUDA library overrides and search path entries so CPU fallback runs strictly from app binaries.
+        /// </summary>
+        public static void ResetCudaRuntimeEnvironment()
+        {
+            lock (_stateLock)
+            {
+                ResetCudaRuntimeEnvironmentLocked();
+            }
+        }
+
+        /// <summary>
+        /// Records a session-level CUDA load failure, cleans CUDA path overrides, and notifies listeners once.
+        /// </summary>
+        public static void MarkCudaRuntimeBlocked(string reason, bool blockedByPolicy)
+        {
+            bool notify = false;
+            lock (_stateLock)
+            {
+                if (!IsCudaRuntimeBlocked)
+                    notify = true;
+
+                IsCudaRuntimeBlocked = true;
+                IsCudaBlockedByPolicy |= blockedByPolicy;
+                if (string.IsNullOrEmpty(CudaRuntimeFailureMessage))
+                    CudaRuntimeFailureMessage = reason;
+                _cudaBackendVerified = false;
+                ResetCudaRuntimeEnvironmentLocked();
+            }
+
+            GpuHelper.InvalidateCudaCache();
+            if (notify)
+            {
+                try { CudaRuntimeBlocked?.Invoke(reason, blockedByPolicy); } catch { }
             }
         }
 
@@ -169,6 +278,84 @@ namespace PaDDY.Services
                 }
                 catch { }
             }
+        }
+
+        /// <summary>
+        /// Verifies that the Whisper CUDA native backend DLL can be loaded under current OS security policy
+        /// without showing modal system Bad Image dialogs. On failure, cleans CUDA paths and falls back cleanly.
+        /// </summary>
+        public static bool TryPrepareCudaRuntime(out string? failureReason, out bool blockedByPolicy)
+        {
+            string? activeDir = null;
+            lock (_stateLock)
+            {
+                if (IsCudaRuntimeBlocked)
+                {
+                    failureReason = CudaRuntimeFailureMessage;
+                    blockedByPolicy = IsCudaBlockedByPolicy;
+                    return false;
+                }
+
+                if (_cudaBackendVerified)
+                {
+                    InitializeCudaRuntimeEnvironment();
+                    failureReason = null;
+                    blockedByPolicy = false;
+                    return true;
+                }
+
+                if (HasValidCudaFiles(CudaWinX64Dir, CudaBaseDir))
+                    activeDir = CudaWinX64Dir;
+                else if (HasValidCudaFiles(AppBundledCudaDir, AppContext.BaseDirectory))
+                    activeDir = AppBundledCudaDir;
+            }
+
+            if (activeDir == null)
+            {
+                failureReason = "CUDA acceleration pack is not installed.";
+                blockedByPolicy = false;
+                return false;
+            }
+
+            InitializeCudaRuntimeEnvironment();
+
+            string cudaDllPath = Path.Combine(activeDir, "ggml-cuda-whisper.dll");
+            IntPtr handle;
+            int win32Error = 0;
+            using (SuppressThreadCriticalErrorDialogs())
+            {
+                handle = LoadLibraryExW(
+                    cudaDllPath,
+                    IntPtr.Zero,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                if (handle == IntPtr.Zero)
+                    win32Error = Marshal.GetLastWin32Error();
+            }
+
+            if (handle != IntPtr.Zero)
+            {
+                lock (_stateLock)
+                {
+                    _cudaBackendVerified = true;
+                }
+                failureReason = null;
+                blockedByPolicy = false;
+                return true;
+            }
+
+            // 4551 = ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION (Smart App Control / WDAC 0xC0E90002)
+            // 577  = ERROR_INVALID_IMAGE_HASH, 4550 = ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION_*, 1260/1275 = policy/driver blocks
+            blockedByPolicy = win32Error is 4551 or 577 or 4550 or 1260 or 1275;
+            string sysMessage = win32Error != 0
+                ? new Win32Exception(win32Error).Message
+                : "Native CUDA backend could not be loaded.";
+
+            failureReason = blockedByPolicy
+                ? $"Windows App Control blocked {Path.GetFileName(cudaDllPath)} (Win32 {win32Error}): {sysMessage}"
+                : $"Failed to load {Path.GetFileName(cudaDllPath)} (Win32 {win32Error}): {sysMessage}";
+
+            MarkCudaRuntimeBlocked(failureReason, blockedByPolicy);
+            return false;
         }
 
         /// <summary>
@@ -381,6 +568,7 @@ namespace PaDDY.Services
                         }
                         Directory.Move(stagingBaseDir, CudaBaseDir);
                         _dllDirectoriesConfigured = false;
+                        ClearRuntimeFailureStateLocked();
                     }
 
                     // Initialize runtime paths for newly downloaded libraries
