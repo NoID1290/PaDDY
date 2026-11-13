@@ -1,8 +1,17 @@
-# Changelog
+﻿# Changelog
 
 All notable changes to PaDDY will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
+
+## [2.4.2.1113] - 2026-11-13
+
+- Enhance CUDA error handling and user notifications for runtime issues
+- Refactor color handling and improve UI responsiveness
+- Fixed flaws causing UI unresponsiveness and startup crashes when activating, downloading, or running CUDA acceleration.
+- Move CodeQL workflow into workflows directory
+- Bump fast-uri from 3.1.5 to 3.1.7 in /StreamDeckPlugin
+- docs updates
 
 ## [2.4.0.0829] - 2026-08-29
 
